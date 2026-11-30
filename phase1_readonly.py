@@ -8,6 +8,7 @@ import re
 import ssl
 import sys
 from dataclasses import dataclass, field
+from datetime import date, datetime, timedelta, timezone
 
 import certifi
 import httpx
@@ -26,6 +27,14 @@ from phase1_reports import (
     read_metrika_report,
     report_arguments,
 )
+from phase1_routing import (
+    PROFILE_ENV,
+    REGISTRY_ENV,
+    InvalidConfiguration,
+    Registry,
+    RequestDenied,
+    _unique_keys,
+)
 from server import (
     TOOLS,
     _handle_adgroups_get,
@@ -34,7 +43,7 @@ from server import (
     _handle_keywords_get,
 )
 from tools_direct_extra import request_with_retry
-from tools_metrika import METRIKA_TOOLS, register_metrika_handlers
+from tools_metrika import METRIKA_TOOLS, _report_params, register_metrika_handlers
 
 _DIRECT = "https://api.direct.yandex.com/json"
 _METRIKA = "https://api-metrika.yandex.net"
@@ -56,14 +65,6 @@ _REPORT_PARAMS = {
     "DateRangeType", "Format", "IncludeVAT", "IncludeDiscount", "Page",
 }
 _METHOD_OVERRIDE_HEADERS = {"x-http-method", "x-http-method-override", "x-method-override"}
-
-
-class InvalidConfiguration(ValueError):
-    pass
-
-
-class RequestDenied(ValueError):
-    pass
 
 
 class UpstreamError(Exception):
@@ -96,17 +97,14 @@ class Settings:
         return cls(env[tokens[0]], env[tokens[1]], int(env[ids[0]]), int(env[ids[1]]), login)
 
     def direct_headers(self):
-        headers = {"Authorization": f"Bearer {self.direct_token}", "Accept-Language": "ru"}
-        if self.login:
-            headers["Client-Login"] = self.login
-        return headers
+        return _direct_headers(self)
 
 
-def _unique_keys(pairs):
-    result = dict(pairs)
-    if len(result) != len(pairs):
-        raise RequestDenied
-    return result
+def _direct_headers(account):
+    headers = {"Authorization": f"Bearer {account.direct_token}", "Accept-Language": "ru"}
+    if account.login:
+        headers["Client-Login"] = account.login
+    return headers
 
 
 def _is_report_request(params):
@@ -130,7 +128,9 @@ def _is_report_request(params):
     )
 
 
-def _guard_http(url, headers, *, operation, counter_id=None):
+def _guard_http(
+    url, headers, *, operation, counter_id=None, metrika_query=None, direct_campaigns=None,
+):
     """Check the actual request immediately before HTTPX sends it."""
     expected_url = httpx.URL(url)
     report_query = counter_id is not None
@@ -154,6 +154,10 @@ def _guard_http(url, headers, *, operation, counter_id=None):
                 raise RequestDenied
             if report_query:
                 params = request.url.params
+                if metrika_query is not None and (
+                    len(params.multi_items()) != len(params) or params != metrika_query
+                ):
+                    raise RequestDenied
                 limit = params.get_list("limit")
                 if (
                     params.get_list("id") != [str(counter_id)]
@@ -170,13 +174,27 @@ def _guard_http(url, headers, *, operation, counter_id=None):
         body = json.loads(request.content, object_pairs_hook=_unique_keys)
         if not isinstance(body, dict) or not isinstance(body.get("params"), dict):
             raise RequestDenied
+        params = body["params"]
         if operation == "report":
-            if body.keys() != {"params"} or not _is_report_request(body["params"]):
+            if body.keys() != {"params"} or not _is_report_request(params):
+                raise RequestDenied
+            if direct_campaigns is not None and params["SelectionCriteria"].get("Filter") != [
+                {"Field": "CampaignId", "Operator": "IN", "Values": [str(value) for value in direct_campaigns]},
+            ]:
                 raise RequestDenied
         elif body.keys() != {"method", "params"} or body["method"] != "get":
             raise RequestDenied
-        elif expected_url.path.endswith("/clients") and body["params"] != {"FieldNames": ["ClientId"]}:
+        elif expected_url.path.endswith("/clients") and params != {"FieldNames": ["ClientId"]}:
             raise RequestDenied
+        elif direct_campaigns is not None:
+            key = "Ids" if expected_url.path.endswith("/campaigns") else "CampaignIds"
+            criteria = params.get("SelectionCriteria")
+            allowed = {key, "Types", "States"} if key == "Ids" else {key}
+            if not isinstance(criteria, dict) or not criteria.keys() <= allowed:
+                raise RequestDenied
+            ids = criteria.get(key)
+            if ids != direct_campaigns or any(type(value) is not int for value in ids):
+                raise RequestDenied
 
     return check
 
@@ -188,8 +206,14 @@ def _tls_context():
     return context
 
 
-def _http_client(url, headers, *, operation, transport, counter_id=None):
-    guard = _guard_http(url, headers, operation=operation, counter_id=counter_id)
+def _http_client(
+    url, headers, *, operation, transport, counter_id=None, metrika_query=None, direct_campaigns=None,
+):
+    guard = _guard_http(
+        url, headers, operation=operation, counter_id=counter_id,
+        metrika_query=metrika_query, direct_campaigns=direct_campaigns,
+    )
+
     async def check_response(response):
         # Reject upstream errors before reading their bodies.
         allowed = (200, 201, 202) if operation == "report" else (200, 204)
@@ -229,39 +253,91 @@ async def _require_direct_cabinet(settings, headers, transport, *, max_wait=None
         raise RequestDenied
 
 
+def _today():
+    # Keep the same default reporting day as the legacy profile.
+    return datetime.now(timezone(timedelta(hours=3))).date()
+
+
 def _error(message):
     return CallToolResult(isError=True, content=[TextContent(type="text", text=message)])
 
 
+async def _direct_report(account, headers, transport, args, campaign_ids):
+    await _require_direct_cabinet(account, headers, transport, max_wait=MAX_RETRY_SECONDS)
+    url = f"{_DIRECT}/v5/reports"
+    async with _http_client(
+        url, headers, operation="report", transport=transport, direct_campaigns=campaign_ids,
+    ) as client:
+        return await read_direct_report(client, url, headers, args, campaign_ids=campaign_ids)
+
+
+async def _metrika_report(counter_id, headers, transport, args, *, scoped):
+    url = _METRIKA + _METRIKA_GET["yd_metrika_report"]
+    query = httpx.QueryParams(_report_params({**args, "limit": args["limit"] + 1})) if scoped else None
+    async with _http_client(
+        url, headers, operation="metrika", transport=transport, counter_id=counter_id, metrika_query=query,
+    ) as client:
+        return await read_metrika_report(client, url, headers, args)
+
+
+async def _counter_metadata(client, url, headers, name, counter):
+    response = await client.get(url, headers=headers)
+    data = response.json()
+    if name == "yd_metrika_counter_get":
+        if type(data["counter"]["id"]) is not int or data["counter"]["id"] != counter.id:
+            raise RequestDenied
+        projected = {"counter": {"id": counter.id}}
+    else:
+        goals = data["goals"]
+        if not isinstance(goals, list) or any(
+            not isinstance(goal, dict) or type(goal.get("id")) is not int for goal in goals
+        ):
+            raise UpstreamError
+        projected = {"goals": [{"id": goal["id"]} for goal in goals if goal["id"] in counter.goals]}
+    return [TextContent(type="text", text=json.dumps(projected))]
+
+
+def _check_direct_result(data, service, campaign_ids):
+    collection = {"campaigns": "Campaigns", "adgroups": "AdGroups", "ads": "Ads", "keywords": "Keywords"}[service]
+    objects = data["result"].get(collection)
+    key = "Id" if service == "campaigns" else "CampaignId"
+    if not isinstance(objects, list) or any(
+        not isinstance(item, dict) or type(item.get(key)) is not int or item[key] not in campaign_ids
+        for item in objects
+    ):
+        raise RequestDenied
+
+
 def create_server(settings, *, transport=None):
+    registry = settings if isinstance(settings, Registry) else None
     mcp = Server("yandex-ads-phase1")
     tools = {}
     for tool in (*TOOLS, *METRIKA_TOOLS):
-        if tool.name in _ALLOWED_TOOLS:
-            tools[tool.name] = Tool(
-                name=tool.name,
-                description=tool.description,
-                inputSchema={**tool.inputSchema, "additionalProperties": False},
-                annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False),
-            )
+        if tool.name not in _ALLOWED_TOOLS:
+            continue
+        schema = {**tool.inputSchema, "additionalProperties": False}
+        if registry is not None:
+            properties = {
+                **schema["properties"],
+                "scope": {"type": "string", "description": "Configured access scope alias."},
+                "product": {"type": "string", "description": "Optional product alias in this scope."},
+                "landing": {"type": "string", "description": "Optional landing alias in this scope."},
+            }
+            if tool.name == "yd_metrika_report":
+                properties.pop("filters")
+                properties["campaign_ids"] = {"type": "array", "items": {"type": "integer"}, "minItems": 1}
+            if tool.name in _DIRECT_GET:
+                for parameter in ("group_ids", "ad_group_ids", "ad_ids", "keyword_ids"):
+                    properties.pop(parameter, None)
+            schema.update(properties=properties, required=[*schema.get("required", []), "scope"])
+        tools[tool.name] = Tool(
+            name=tool.name, description=tool.description, inputSchema=schema,
+            annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False),
+        )
     validators = {name: Draft202012Validator(tool.inputSchema) for name, tool in tools.items()}
     metrika_handlers = {}
-    register_metrika_handlers(metrika_handlers, settings.metrika_token)
-    direct_headers = settings.direct_headers()
-    metrika_headers = {"Authorization": f"OAuth {settings.metrika_token}"}
-
-    async def direct_report(args):
-        await _require_direct_cabinet(settings, direct_headers, transport, max_wait=MAX_RETRY_SECONDS)
-        url = f"{_DIRECT}/v5/reports"
-        async with _http_client(url, direct_headers, operation="report", transport=transport) as client:
-            return await read_direct_report(client, url, direct_headers, args)
-
-    async def metrika_report(args):
-        url = _METRIKA + _METRIKA_GET["yd_metrika_report"]
-        async with _http_client(
-            url, metrika_headers, operation="metrika", transport=transport, counter_id=settings.counter_id,
-        ) as client:
-            return await read_metrika_report(client, url, metrika_headers, args)
+    if registry is None:
+        register_metrika_handlers(metrika_handlers, settings.metrika_token)
 
     @mcp.list_tools()
     async def list_tools():
@@ -277,34 +353,83 @@ def create_server(settings, *, transport=None):
             return _error("Недопустимые параметры инструмента.")
 
         try:
-            if name in _METRIKA_GET and (
-                type(arguments["counter_id"]) is not int or arguments["counter_id"] != settings.counter_id
-            ):
-                raise RequestDenied
+            scope = None
+            args = arguments
+            if registry is not None:
+                scope = registry.scopes.get(arguments["scope"])
+                if scope is None:
+                    raise RequestDenied
+                args = scope.resolve(arguments)
 
-            if name in ("yd_report", "yd_metrika_report"):
-                direct = name == "yd_report"
-                args = report_arguments(arguments, direct=direct)
-                read_report = direct_report if direct else metrika_report
-                result = await asyncio.wait_for(read_report(args), timeout=DEADLINE_SECONDS)
-                return [TextContent(type="text", text=result)]
+            is_report = name in ("yd_report", "yd_metrika_report")
+            if is_report:
+                args = report_arguments(args, direct=name == "yd_report")
 
             if name in _METRIKA_GET:
-                url = _METRIKA + _METRIKA_GET[name].format(counter_id=settings.counter_id)
-                async with _http_client(url, metrika_headers, operation="metrika", transport=transport) as client:
-                    return await metrika_handlers[name](client, arguments)
+                counter_id = args["counter_id"]
+                if type(counter_id) is not int:
+                    raise RequestDenied
+                counter = scope.counters.get(counter_id) if scope is not None else None
+                if scope is not None:
+                    if counter is None:
+                        raise RequestDenied
+                    if is_report:
+                        scope.check_period(date.fromisoformat(args["date1"]), date.fromisoformat(args["date2"]))
+                        args = scope.scope_metrika(args, counter)
+                    else:
+                        today = _today()
+                        scope.check_period(today, today)
+                elif counter_id != settings.counter_id:
+                    raise RequestDenied
 
-            await _require_direct_cabinet(settings, direct_headers, transport)
+                token = counter.token if counter is not None else settings.metrika_token
+                headers = {"Authorization": f"OAuth {token}"}
+                if is_report:
+                    report = _metrika_report(counter_id, headers, transport, args, scoped=scope is not None)
+                    result = await asyncio.wait_for(report, timeout=DEADLINE_SECONDS)
+                    return [TextContent(type="text", text=result)]
+
+                url = _METRIKA + _METRIKA_GET[name].format(counter_id=counter_id)
+                async with _http_client(url, headers, operation="metrika", transport=transport) as client:
+                    if counter is not None:
+                        return await _counter_metadata(client, url, headers, name, counter)
+                    return await metrika_handlers[name](client, args)
+
+            account = scope if scope is not None else settings
+            headers = _direct_headers(account)
+            campaign_ids = None
+            if scope is not None:
+                args = scope.scope_direct(name, args)
+                campaign_ids = args["ids" if name == "yd_campaigns_get" else "campaign_ids"]
+                if is_report:
+                    scope.check_period(date.fromisoformat(args["date_from"]), date.fromisoformat(args["date_to"]))
+                    if "CampaignId" not in args["field_names"]:
+                        raise RequestDenied
+                else:
+                    today = _today()
+                    scope.check_period(today, today)
+
+            if is_report:
+                report = _direct_report(account, headers, transport, args, campaign_ids)
+                result = await asyncio.wait_for(report, timeout=DEADLINE_SECONDS)
+                return [TextContent(type="text", text=result)]
+
+            await _require_direct_cabinet(account, headers, transport)
             path, handler = _DIRECT_GET[name]
             url = f"{_DIRECT}/{path}"
 
             async def direct_get(client, service, method, params):
                 if service != path.split("/")[-1] or method != "get":
                     raise RequestDenied
-                return await _direct_json(url, direct_headers, params, client)
+                data = await _direct_json(url, headers, params, client)
+                if campaign_ids is not None:
+                    _check_direct_result(data, service, campaign_ids)
+                return data
 
-            async with _http_client(url, direct_headers, operation="get", transport=transport) as client:
-                return await handler(client, arguments, api=direct_get)
+            async with _http_client(
+                url, headers, operation="get", transport=transport, direct_campaigns=campaign_ids,
+            ) as client:
+                return await handler(client, args, api=direct_get)
         except asyncio.TimeoutError:
             return _error(f"Отчёт не готов за {DEADLINE_SECONDS} секунд. Сузьте период или повторите запрос позже.")
         except ReportError as exc:
@@ -316,7 +441,6 @@ def create_server(settings, *, transport=None):
 
     return mcp
 
-
 async def run(settings, *, transport=None):
     mcp = create_server(settings, transport=transport)
     async with stdio_server() as (read_stream, write_stream):
@@ -327,7 +451,8 @@ def main_sync():
     # The stdio SDK can log tool names or invalid request payloads. This process logs no payloads.
     logging.disable(logging.CRITICAL)
     try:
-        settings = Settings.from_env(os.environ)
+        env = os.environ
+        settings = Registry.from_env(env) if REGISTRY_ENV in env or PROFILE_ENV in env else Settings.from_env(env)
         asyncio.run(run(settings))
     except InvalidConfiguration as exc:
         print(str(exc), file=sys.stderr)

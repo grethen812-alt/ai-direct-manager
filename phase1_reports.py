@@ -90,7 +90,9 @@ async def _body(response, media_types):
         raise ReportError(_FORMAT_ERROR) from None
 
 
-def _tsv(text, fields):
+def _tsv(text, fields, *, campaign_ids=None):
+    campaign_column = fields.index("CampaignId") if campaign_ids is not None else None
+    permitted = {str(campaign) for campaign in campaign_ids} if campaign_ids is not None else set()
     try:
         rows = csv.reader(io.StringIO(text, newline=""), delimiter="\t", strict=True)
         if next(rows, None) != fields:
@@ -100,6 +102,8 @@ def _tsv(text, fields):
                 raise _rows_error(MAX_ROWS)
             if len(row) != len(fields):
                 raise ReportError(_FORMAT_ERROR)
+            if campaign_column is not None and row[campaign_column] not in permitted:
+                raise ReportError("Отчёт Директа выходит за пределы разрешённых кампаний.")
     except csv.Error:
         raise ReportError(_FORMAT_ERROR) from None
     return text
@@ -160,7 +164,7 @@ def _metrika_json(text, args):
         raise ReportError(_FORMAT_ERROR) from None
 
 
-async def read_direct_report(client, url, headers, args):
+async def read_direct_report(client, url, headers, args, *, campaign_ids=None):
     body = _report_body(args)
     body["params"]["Page"] = DIRECT_PAGE
     headers = {
@@ -175,7 +179,7 @@ async def read_direct_report(client, url, headers, args):
         async with client.stream("POST", url, headers=headers, json=body, timeout=30) as response:
             if response.status_code == 200:
                 text = await _body(response, {"text/tab-separated-values", "text/plain"})
-                return _tsv(text, args["field_names"])
+                return _tsv(text, args["field_names"], campaign_ids=campaign_ids)
             # The phase-one HTTP client only admits 200, 201 or 202 for this endpoint.
             delay = _retry_delay(response.headers.get("retryIn", "5"))
         if attempt < 29:

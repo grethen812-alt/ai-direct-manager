@@ -31,7 +31,7 @@ jobs:
       - name: Run offline safety tests
         run: |
           python test_safety.py
-          python -m unittest -v test_phase1_readonly test_phase1_reports
+          python -m unittest -v test_phase1_readonly test_phase1_reports test_phase1_routing
 
       - name: Check installed entry points
         run: |
