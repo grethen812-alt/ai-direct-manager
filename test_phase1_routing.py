@@ -11,6 +11,7 @@ import tempfile
 import unittest
 from contextlib import asynccontextmanager
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 from mcp import ClientSession, StdioServerParameters
@@ -24,6 +25,10 @@ START = "2026-11-01"
 END = "2026-11-02"
 COUNTER = {"counter_id": 202}
 VISITS = {**COUNTER, "metrics": ["ym:s:visits"], "date1": START, "date2": END}
+PAGE_PREDICATES = (
+    "(ym:s:startURLDomain=='example.test' AND ym:s:startURLPath=='/page-1') OR "
+    "(ym:s:startURLDomain=='alias.test' AND ym:s:startURLPath=='/landing')"
+)
 
 
 def add_account(data, env, number):
@@ -111,15 +116,43 @@ class FixtureAPI(httpx.MockTransport):
         filters = request.url.params["filters"]
         orders = set(re.findall(r"ym:s:lastDirectClickOrder==(\d+)", filters))
         urls = set(re.findall(r"ym:s:startURL=='([^']+)'", filters))
-        assert orders and urls and ") AND (" in filters
+        pages = set(re.findall(r"\(ym:s:startURLDomain=='([^']+)' AND ym:s:startURLPath=='([^']+)'\)", filters))
+        assert orders and (urls or pages) and ") AND (" in filters
         events = [
             (str(1000 + n), f"https://example.test/page-{landing}", n + 8 if n == landing else 100)
             for n in range(1, 9) for landing in range(1, 9)
         ]
-        visits = sum(count for order, url, count in events if order in orders and url in urls)
-        return httpx.Response(200, json={
-            "data": [{"metrics": [visits]}], "sampled": False, "total_rows": 1,
-        })
+        events.extend([
+            ("1001", "https://example.test/page-1?utm_source=direct&utm_campaign=fixture", 2),
+            ("1001", "https://example.test/page-1?yclid=123456", 3),
+            ("1001", "https://example.test/page-1?gclid=fixture&ref=%2Flanding#anchor", 4),
+            ("1001", "https://alias.test/landing?param=&param=two", 5),
+            ("1002", "https://example.test/page-1?utm_source=direct", 100),  # Foreign campaign.
+            ("1001", "https://example.test.evil.test/page-1?utm_source=direct", 100),
+            ("1001", "https://sub.example.test/page-1?utm_source=direct", 100),
+            ("1001", "https://foreign.test/?next=https://example.test/page-1", 100),
+            ("1001", "https://example.test/page-1-extra?yclid=123456", 100),
+            ("1001", "https://example.test/page-1/?yclid=123456", 100),
+            ("1001", "https://example.test/landing?utm_source=direct", 100),  # Only on alias.test.
+            ("1001", "https://alias.test/page-1?utm_source=direct", 100),  # Only on example.test.
+        ])
+        groups = {}
+        dimensions = request.url.params.get("dimensions", "").split(",") if "dimensions" in request.url.params else []
+        for order, url, count in events:
+            parsed = urlsplit(url)
+            if order not in orders or (url not in urls and (parsed.hostname, parsed.path) not in pages):
+                continue
+            values = {
+                "ym:s:startURLDomain": parsed.hostname, "ym:s:startURLPath": parsed.path,
+                "ym:s:startURL": url, "ym:s:lastDirectClickOrder": order, "ym:s:date": START,
+            }
+            key = tuple(values[dimension] for dimension in dimensions)
+            groups[key] = groups.get(key, 0) + count
+        rows = [
+            {"metrics": [visits], "dimensions": [{"name": value} for value in group]}
+            for group, visits in groups.items()
+        ]
+        return httpx.Response(200, json={"data": rows, "sampled": False, "total_rows": len(rows)})
 
 
 class RegistryFixture:
@@ -278,6 +311,46 @@ class RouteStdioTest(RegistryFixture, unittest.IsolatedAsyncioTestCase):
             result = await self.check_read(session, "yd_metrika_report", {**VISITS, "scope": "alternate"})
             self.assertEqual(json.loads(result)["data"][0]["metrics"], [100])
 
+    async def test_domain_and_path_ignore_ad_parameters_and_isolate_visits(self):
+        self.data["landings"]["page-1"] = {
+            "product": "product-1",
+            "entry_pages": [{"domain": "example.test", "path": "/page-1"}, {"domain": "alias.test", "path": "/landing"}],
+        }
+        self.data["scopes"]["cab-1"]["campaign_ids"].append(1101)
+        args = {
+            **VISITS, "scope": "cab-1", "campaign_ids": [1001],
+            "dimensions": ["ym:s:startURLDomain", "ym:s:startURLPath"],
+        }
+        async with self.connect(**{PROFILE_ENV: "restricted"}) as session:
+            for changed in (
+                {"filters": "ym:s:startURLDomain=='foreign.test'"},
+                {"campaign_ids": [1002]},
+                {"landing": "page-2"},
+                {"product": "product-2"},
+                {"domain": "foreign.test"},
+                {"path": "/page-2"},
+                {"dimensions": ["ym:s:startURL"]},
+            ):
+                with self.subTest(changed=changed):
+                    result = await session.call_tool("yd_metrika_report", {**args, **changed})
+                    self.assertTrue(result.isError, result.content)
+            self.assertEqual(self.requests(), [])
+
+            result = await self.check_read(session, "yd_metrika_report", args)
+            rows = json.loads(result)["data"]
+            visits = {tuple(value["name"] for value in row["dimensions"]): row["metrics"][0] for row in rows}
+            self.assertEqual(visits, {("example.test", "/page-1"): 18, ("alias.test", "/landing"): 5})
+            request = self.requests()[0]
+            self.assertEqual(request["path"], "/stat/v1/data")
+            self.assertEqual(request["query"]["filters"], f"(ym:s:lastDirectClickOrder==1001) AND ({PAGE_PREDICATES})")
+
+            args.pop("campaign_ids")
+            await self.check_read(session, "yd_metrika_report", args)
+            self.assertEqual(
+                self.requests()[1]["query"]["filters"],
+                f"(ym:s:lastDirectClickOrder==1001 OR ym:s:lastDirectClickOrder==1101) AND ({PAGE_PREDICATES})",
+            )
+
     async def test_invalid_scoped_payloads_never_reach_mock_transport(self):
         def fail(_):
             self.fail("Scoped predicate was bypassed")
@@ -285,15 +358,18 @@ class RouteStdioTest(RegistryFixture, unittest.IsolatedAsyncioTestCase):
         mock = httpx.MockTransport(fail)
         url = "https://api-metrika.yandex.net/stat/v1/data"
         headers = {"Authorization": "OAuth fixture-metrika"}
-        query = {"id": "202", "limit": "2", "metrics": "ym:s:visits", "filters": "fixture-scope"}
+        filters = f"(ym:s:lastDirectClickOrder==1001) AND ({PAGE_PREDICATES})"
+        query = {"id": "202", "limit": "2", "metrics": "ym:s:visits", "filters": filters}
         async with server._http_client(
             url, headers, operation="metrika", transport=mock, counter_id=202,
             metrika_query=httpx.QueryParams(query),
         ) as client:
             for changed in [
                 {key: value for key, value in query.items() if key != "filters"},
-                {**query, "filters": ["fixture-scope", "other-filter"]},
-                {**query, "filters": "other-filter"},
+                {**query, "filters": [filters, "other-filter"]},
+                {**query, "filters": filters.replace("==1001", "==1002")},
+                {**query, "filters": filters.replace("example.test", "other.test")},
+                {**query, "filters": filters.replace("/page-1", "/page-2")},
                 {**query, "metrics": "ym:s:goal302reaches"},
             ]:
                 with self.assertRaises(server.RequestDenied):
@@ -351,6 +427,47 @@ class RegistryValidationTest(RegistryFixture, unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertIn("Некорректная конфигурация", result.stderr)
             self.assertNotIn(str(self.file), result.stderr)
+
+    def test_domain_and_path_config_rejects_invalid_values_and_excess_conditions(self):
+        for entries in (
+            {"entry_pages": []},
+            {"entry_pages": [{"domain": "*.example.test", "path": "/page-1"}]},
+            {"entry_pages": [{"domain": "example.test:80", "path": "/page-1"}]},
+            {"entry_pages": [{"domain": "example.test@evil.test", "path": "/page-1"}]},
+            {"entry_pages": [{"domain": "example.test", "path": "/page-1?utm_source=direct"}]},
+            {"entry_pages": [{"domain": "example.test", "path": "/page-1#fragment"}]},
+            {"entry_pages": [{"domain": "example.test", "path": "/page-1' OR 'b"}]},
+            {"entry_pages": [{"domain": "example.test", "path": "/page-1/../page-2"}]},
+            {"entry_pages": [{"domain": "example.test", "path": "/page-1%2Fpage-2"}]},
+            {"entry_pages": [{"domain": "example.test", "path": f"/page-{i}"} for i in range(10)]},
+            {
+                "entry_urls": ["https://example.test/page-1"],
+                "entry_pages": [{"domain": "example.test", "path": "/page-1"}],
+            },
+        ):
+            with self.subTest(entries=entries):
+                self.data["landings"]["page-1"] = {"product": "product-1", **entries}
+                self.save_registry()
+                with self.assertRaises(InvalidConfiguration):
+                    Registry.from_env(self.env)
+
+    def test_domain_and_path_config_detects_overlap_with_exact_or_normalized_entries(self):
+        entry = {"domain": "example.test", "path": "/page-1"}
+        self.data["landings"]["page-1"] = {"product": "product-1", "entry_pages": [entry]}
+        self.data["scopes"]["alternate"] = {**self.data["scopes"]["cab-1"], "landing": "other-page"}
+        for entries in (
+            {"entry_urls": ["https://example.test/page-1?yclid=123456"]},
+            {"entry_pages": [entry]},
+        ):
+            with self.subTest(entries=entries):
+                self.data["landings"]["other-page"] = {"product": "other-product", **entries}
+                self.save_registry()
+                with self.assertRaises(InvalidConfiguration):
+                    Registry.from_env(self.env)
+
+        self.data["landings"]["other-page"] = {"product": "other-product", "entry_urls": ["https://example.test/page-10"]}
+        self.save_registry()
+        self.assertIn("cab-1", Registry.from_env(self.env).scopes)
 
     def test_config_rejects_ambiguity_bad_references_and_inline_secrets(self):
         for modify in (

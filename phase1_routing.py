@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import date
 from itertools import combinations
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from jsonschema import Draft202012Validator
 
@@ -42,6 +43,13 @@ _URL = {
 }
 
 
+_DNS_LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+_DOMAIN = {"type": "string", "maxLength": 253, "pattern": rf"^(?:{_DNS_LABEL}\.)+{_DNS_LABEL}\Z"}
+_PATH = {"type": "string", "maxLength": 512, "pattern": r"^/[a-zA-Z0-9._~+/-]*\Z"}
+_MAX_FILTER_CONDITIONS = 20
+_MAX_FILTER_LENGTH = 10_000
+
+
 def _object(required, **optional):
     return {
         "type": "object", "required": list(required), "additionalProperties": False,
@@ -67,7 +75,14 @@ _SCHEMA = Draft202012Validator(_object({
         login={"type": "string", "pattern": r"^[A-Za-z0-9._@-]{1,128}\Z"},
     )),
     "counters": _map(_object({"id": _ID, "token_env": _TOKEN_REF})),
-    "landings": _map(_object({"product": _ALIAS, "entry_urls": _list(_URL)})),
+    "landings": _map({
+        **_object(
+            {"product": _ALIAS},
+            entry_urls=_list(_URL),
+            entry_pages=_list(_object({"domain": _DOMAIN, "path": _PATH})),
+        ),
+        "oneOf": [{"required": ["entry_urls"]}, {"required": ["entry_pages"]}],
+    }),
     "scopes": _map(_object({
         "account": _ALIAS, "campaign_ids": _list(_ID), "valid_from": _DAY,
         "counters": _map(_list(_ID, 0), 0),
@@ -77,7 +92,9 @@ _SCHEMA = Draft202012Validator(_object({
 
 # Restrict the shared counter to aggregate visit metrics and explicit scoped goals.
 _METRICS = frozenset({"ym:s:visits", "ym:s:users", "ym:s:pageviews", "ym:s:bounceRate"})
-_DIMENSIONS = frozenset({"ym:s:date", "ym:s:startURL", "ym:s:lastDirectClickOrder"})
+_DIMENSIONS = frozenset({"ym:s:date", "ym:s:lastDirectClickOrder"})
+_PAGE_DIMENSIONS = frozenset({"ym:s:startURLDomain", "ym:s:startURLPath"})
+_URL_DIMENSIONS = frozenset({"ym:s:startURL"})
 _GOAL_METRIC = re.compile(r"ym:s:goal([1-9][0-9]{0,18})(?:reaches|visits|conversionRate)")
 
 
@@ -95,7 +112,8 @@ class Scope:
     direct_token: str = field(repr=False)
     product: str | None
     landing: str | None
-    entry_urls: tuple
+    entry_urls: tuple[str, ...]
+    entry_pages: tuple[tuple[str, str], ...]
     campaign_ids: tuple
     direct_campaign_ids: tuple
     valid_from: date
@@ -124,9 +142,10 @@ class Scope:
 
     def scope_metrika(self, args, counter):
         ids = args.get("campaign_ids", self.campaign_ids)
+        dimensions = _DIMENSIONS | (_PAGE_DIMENSIONS if self.entry_pages else _URL_DIMENSIONS)
         if (
             not ids or any(type(value) is not int or value not in self.campaign_ids for value in ids)
-            or any(dimension not in _DIMENSIONS for dimension in args.get("dimensions", []))
+            or any(dimension not in dimensions for dimension in args.get("dimensions", []))
         ):
             raise RequestDenied
         for metric in args["metrics"]:
@@ -139,15 +158,38 @@ class Scope:
         if any(field.removeprefix("-") not in fields for field in args.get("sort", [])):
             raise RequestDenied
 
-        filters = _visit_filter(dict.fromkeys(ids), self.entry_urls)
+        filters = _visit_filter(dict.fromkeys(ids), self.entry_urls, self.entry_pages)
         return {**args, "filters": filters}
 
 
-def _visit_filter(campaigns, urls):
-    # Scope predicates use the same visit namespace and intersect at the API.
+def _visit_filter(campaigns, urls, pages):
+    # Keep each domain paired with its path before intersecting with the campaigns.
     orders = [f"ym:s:lastDirectClickOrder=={campaign}" for campaign in campaigns]
-    pages = [f"ym:s:startURL=='{url}'" for url in urls]
-    return "(" + " OR ".join(orders) + ") AND (" + " OR ".join(pages) + ")"
+    entries = [f"ym:s:startURL=='{url}'" for url in urls]
+    entries.extend(
+        f"(ym:s:startURLDomain=='{domain}' AND ym:s:startURLPath=='{path}')"
+        for domain, path in pages
+    )
+    return "(" + " OR ".join(orders) + ") AND (" + " OR ".join(entries) + ")"
+
+
+def _entry_pages(landing):
+    return tuple((page["domain"], page["path"]) for page in landing.get("entry_pages", ()))
+
+
+def _url_locations(urls):
+    return {(url.hostname, url.path) for url in map(urlsplit, urls)}
+
+
+def _overlapping_landings(first, second):
+    left_urls, right_urls = set(first.get("entry_urls", ())), set(second.get("entry_urls", ()))
+    left_pages, right_pages = set(_entry_pages(first)), set(_entry_pages(second))
+    return bool(
+        left_urls & right_urls
+        or left_pages & right_pages
+        or left_pages & _url_locations(right_urls)
+        or right_pages & _url_locations(left_urls)
+    )
 
 
 @dataclass(frozen=True)
@@ -201,6 +243,11 @@ def _load_scopes(data, profile, env):
     if {item["token_env"] for item in accounts.values()} & {item["token_env"] for item in counters.values()}:
         raise ValueError
 
+    for landing in landings.values():
+        for _, path in _entry_pages(landing):
+            if "//" in path or {".", ".."}.intersection(path.split("/")):
+                raise ValueError
+
     bindings = data["scopes"]
     periods = {}
     campaign_locations = {}
@@ -211,10 +258,15 @@ def _load_scopes(data, profile, env):
         landing = binding.get("landing")
         if landing is None and binding["counters"]:
             raise ValueError
-        urls = landings[landing]["entry_urls"] if landing is not None else ()
         ids = binding["campaign_ids"]
-        if binding["counters"] and (len(ids) + len(urls) > 20 or len(_visit_filter(ids, urls)) > 10000):
-            raise ValueError
+        if binding["counters"]:
+            entries = landings[landing]
+            urls, pages = entries.get("entry_urls", ()), _entry_pages(entries)
+            if (
+                len(ids) + len(urls) + 2 * len(pages) > _MAX_FILTER_CONDITIONS
+                or len(_visit_filter(ids, urls, pages)) > _MAX_FILTER_LENGTH
+            ):
+                raise ValueError
         start = date.fromisoformat(binding["valid_from"])
         end = date.fromisoformat(binding["valid_to"]) if "valid_to" in binding else date.max
         if start > end:
@@ -232,7 +284,7 @@ def _load_scopes(data, profile, env):
         if (
             a["counters"].keys() & b["counters"].keys()
             and set(a["campaign_ids"]).intersection(b["campaign_ids"])
-            and set(landings[a["landing"]]["entry_urls"]).intersection(landings[b["landing"]]["entry_urls"])
+            and _overlapping_landings(landings[a["landing"]], landings[b["landing"]])
             and max(periods[first][0], periods[second][0]) <= min(periods[first][1], periods[second][1])
         ):
             raise ValueError
@@ -254,7 +306,7 @@ def _load_scopes(data, profile, env):
         ids = tuple(binding["campaign_ids"])
         scopes[name] = Scope(
             account["client_id"], account.get("login", ""), direct_token, landing.get("product"), landing_key,
-            tuple(landing.get("entry_urls", ())), ids,
+            tuple(landing.get("entry_urls", ())), _entry_pages(landing), ids,
             tuple(campaign for campaign in ids if landing_key is None or len(campaign_locations[campaign][1]) == 1),
             *periods[name], scoped_counters,
         )
