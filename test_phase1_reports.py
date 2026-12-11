@@ -23,6 +23,7 @@ def metrika_data(count=1, **meta):
         "data": [{"metrics": [9]}] * count,
         "total_rows": count,
         "sampled": False,
+        "contains_sensitive_data": False,
         **meta,
     }
 
@@ -128,6 +129,28 @@ class ReportTest(unittest.IsolatedAsyncioTestCase):
                     else:
                         self.assertEqual(json.loads(result.content[0].text), payload)
 
+    async def test_sensitive_or_unknown_metrika_flag_blocks_entire_response(self):
+        flag = "contains_sensitive_data"
+        for override in ({flag: True}, {flag: None}, {flag: "false"}, {flag: 0}, {}):
+            payload = metrika_data(totals=[9], query={"filters": "fixture-private-query"})
+            payload.pop(flag)
+            payload.update(override)
+
+            async def respond(_):
+                return httpx.Response(200, json=payload)
+
+            with self.subTest(override=override):
+                async with self.connect(respond) as session:
+                    result = await session.call_tool("yd_metrika_report", METRIKA_REPORT)
+                self.assertTrue(result.isError)
+                self.assertEqual(len(result.content), 1)
+                expected = (
+                    "Отчёт Метрики заблокирован: contains_sensitive_data=true." if override.get(flag) is True
+                    else "Отчёт Метрики заблокирован: отсутствует корректный флаг contains_sensitive_data."
+                )
+                self.assertEqual(result.content[0].text, expected)
+                self.assertEqual(len(self.requests), 1)
+
     async def test_malformed_reports_do_not_echo_payload(self):
         for name, args, factory in [
             ("yd_report", REPORT, lambda: httpx.Response(200, json={"error": "hidden"})),
@@ -143,6 +166,11 @@ class ReportTest(unittest.IsolatedAsyncioTestCase):
             )),
             ("yd_metrika_report", METRIKA_REPORT, lambda: httpx.Response(
                 200, headers={"Content-Type": "application/json"}, content=b'{"data":[],"sampled":false,"total_rows":0,"total_rows":1}',
+            )),
+            ("yd_metrika_report", METRIKA_REPORT, lambda: httpx.Response(
+                200, headers={"Content-Type": "application/json"},
+                content=b'{"data":[],"sampled":false,"total_rows":0,'
+                        b'"contains_sensitive_data":true,"contains_sensitive_data":false}',
             )),
         ]:
             async def respond(_):

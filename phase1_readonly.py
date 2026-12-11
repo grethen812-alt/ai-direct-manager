@@ -48,7 +48,7 @@ from tools_metrika import METRIKA_TOOLS, _report_params, register_metrika_handle
 _DIRECT = "https://api.direct.yandex.com/json"
 _METRIKA = "https://api-metrika.yandex.net"
 _DIRECT_GET = {
-    "yd_campaigns_get": ("v5/campaigns", _handle_campaigns_get),
+    "yd_campaigns_get": ("v501/campaigns", _handle_campaigns_get),
     "yd_adgroups_get": ("v5/adgroups", _handle_adgroups_get),
     "yd_ads_get": ("v501/ads", _handle_ads_get),
     "yd_keywords_get": ("v5/keywords", _handle_keywords_get),

@@ -63,7 +63,11 @@ class FixtureAPI(httpx.MockTransport):
                 assert body["method"] == "get"
                 if body["params"]["SelectionCriteria"].get("Ids") == [999]:
                     return httpx.Response(200, json={"error": {"error_detail": FIXTURE_SECRET}})
-                return httpx.Response(200, json={"result": {collection: [{"Id": 1}]}})
+                item = {"Id": 1}
+                if service == "campaigns":
+                    assert path == "/json/v501/campaigns"
+                    item["Type"] = "UNIFIED_CAMPAIGN"
+                return httpx.Response(200, json={"result": {collection: [item]}})
         if path == "/management/v1/counter/202":
             return httpx.Response(200, json={"counter": {"id": 202, "name": "Синтетический счётчик"}})
         if path == "/management/v1/counter/202/goals":
@@ -77,7 +81,9 @@ class FixtureAPI(httpx.MockTransport):
             row = {"metrics": [9 if metric == "ym:s:visits" else 0 for metric in metrics]}
             if dimensions:
                 row["dimensions"] = [{"name": "Синтетическая группа"} for _ in dimensions.split(",")]
-            return httpx.Response(200, json={"data": [row], "sampled": False, "total_rows": 1})
+            return httpx.Response(200, json={
+                "data": [row], "sampled": False, "total_rows": 1, "contains_sensitive_data": False,
+            })
         raise AssertionError("Unexpected outbound path")
 
 

@@ -54,7 +54,7 @@ Python-процесс читает переменные окружения. Фа
 
 | Инструмент MCP | Операция API |
 | --- | --- |
-| `yd_campaigns_get` | Директ `campaigns.get` |
+| `yd_campaigns_get` | Директ `POST /json/v501/campaigns`, операция `get`, исходный `Type` из API |
 | `yd_adgroups_get` | Директ `adgroups.get` |
 | `yd_ads_get` | Директ `ads.get` через v501 |
 | `yd_keywords_get` | Директ `keywords.get` |
@@ -96,6 +96,36 @@ Python-процесс читает переменные окружения. Фа
 [Бюджет запроса Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels#limits) ·
 [Формат отчётов Директа](https://yandex.ru/dev/direct/doc/ru/report-format) ·
 [Формат отчётов Метрики](https://yandex.ru/dev/metrika/ru/stat/openapi/data_1)
+
+## Тип кампании и конфиденциальность отчётов
+
+Для Единой перфоманс-кампании Яндекс документирует `campaigns.get` на v501.
+Профиль читает кампании с этого маршрута. Значение `Type` передаётся из ответа
+API как есть, включая `UNIFIED_CAMPAIGN` и `UNKNOWN`. При ошибке v501 запрос
+завершается ошибкой. Проверка принадлежности кабинета по `Clients.get` сохраняется.
+[Методы сервиса Campaigns](https://yandex.ru/dev/direct/doc/ru/campaigns/campaigns) ·
+[Параметры UnifiedCampaign](https://yandex.ru/dev/direct/doc/ru/campaigns/get-unified-campaign)
+
+Яндекс описывает `contains_sensitive_data` как признак возможного отсутствия
+части конфиденциальных полей. При `true` такие данные, как демография, страницы
+входа и поисковые фразы, скрываются при выборке меньше 10 посетителей. Значение
+`true` не подтверждает обезличивание всего ответа. Правило применяется и к
+агрегированному отчёту по визитам.
+
+Профиль первой фазы передаёт отчёт Метрики только при явном логическом
+`contains_sensitive_data: false` и сохраняет флаг в ответе. При `true`,
+отсутствии флага или некорректном значении клиент получает фиксированную ошибку
+без строк, итогов и метаданных исходного ответа. Фильтры кампании и посадочной,
+пределы объёма и проверки полноты действуют как прежде.
+
+Secure MCP Tunnel передаёт ответы в сервис OpenAI, даже когда сервер работает
+в локальной сети. Значение `false` допускает выдачу по правилу MCP, а решение о
+допустимости передачи рабочих отчётов зависит от состава данных и корпоративной
+политики. Если Яндекс помечает целевой агрегат как `true`, этот отчёт
+остаётся доступен для проверки в локальном доверенном контуре через API.
+[Формат отчётов Метрики](https://yandex.ru/dev/metrika/ru/stat/openapi/data_1) ·
+[Транспорт Secure MCP Tunnel](https://developers.openai.com/api/docs/guides/secure-mcp-tunnels) ·
+[Конфиденциальность рабочих данных OpenAI](https://openai.com/enterprise-privacy/)
 
 ## Синтетический сервер и Secure MCP Tunnel
 

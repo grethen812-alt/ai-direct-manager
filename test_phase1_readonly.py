@@ -87,7 +87,7 @@ class ProfileTest(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("client_login", tool.inputSchema["properties"])
 
             for name, args, path, expected in [
-                ("yd_campaigns_get", {}, "/json/v5/campaigns", "Campaigns"),
+                ("yd_campaigns_get", {}, "/json/v501/campaigns", '"Type": "UNIFIED_CAMPAIGN"'),
                 ("yd_adgroups_get", {"campaign_ids": [1]}, "/json/v5/adgroups", "AdGroups"),
                 ("yd_ads_get", {"ad_ids": ["9007199254740993"]}, "/json/v501/ads", "Ads"),
                 ("yd_keywords_get", {"campaign_ids": [1]}, "/json/v5/keywords", "Keywords"),
@@ -154,7 +154,7 @@ class ProfileTest(unittest.IsolatedAsyncioTestCase):
                 result = await session.call_tool(name, args)
                 self.assertTrue(result.isError)
                 self.assertEqual(result.content[0].text, "Не удалось получить данные из API Яндекса.")
-            self.assertEqual(self.requests(), [PROBE, "/json/v5/campaigns", PROBE, "/json/v5/reports",
+            self.assertEqual(self.requests(), [PROBE, "/json/v501/campaigns", PROBE, "/json/v5/reports",
                                               PROBE, "/json/v5/reports", "/stat/v1/data"])
             self.errlog.seek(0)
             self.assertEqual(self.errlog.read(), "")
@@ -163,7 +163,7 @@ class ProfileTest(unittest.IsolatedAsyncioTestCase):
         def reject_network(request):
             self.fail("Unsafe request reached the transport")
 
-        direct = "https://api.direct.yandex.com/json/v5/campaigns"
+        direct = "https://api.direct.yandex.com/json/v501/campaigns"
         headers = SETTINGS.direct_headers()
         mock = httpx.MockTransport(reject_network)
         async with profile._http_client(direct, headers, operation="get", transport=mock) as client:
@@ -180,6 +180,7 @@ class ProfileTest(unittest.IsolatedAsyncioTestCase):
                 ("POST", direct + "?client_login=foreign", headers, body),
                 ("POST", direct.replace("api.direct.yandex.com", "example.test"), headers, body),
                 ("POST", direct.replace("campaigns", "clients"), headers, body),
+                ("POST", direct.replace("v501", "v5"), headers, body),
             ]:
                 with self.subTest(method=method, url=url), self.assertRaises(profile.RequestDenied):
                     await client.request(method, url, headers=sent_headers, json=payload)

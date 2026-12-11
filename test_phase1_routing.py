@@ -97,7 +97,14 @@ class FixtureAPI(httpx.MockTransport):
             assert params["SelectionCriteria"][key] == [1000 + number]
             campaign = 9999 if self.failure == "foreign-object" else 1000 + number
             collection = {"campaigns": "Campaigns", "adgroups": "AdGroups", "ads": "Ads", "keywords": "Keywords"}[service]
-            entity = {"Id": campaign} if service == "campaigns" else {"Id": number, "CampaignId": campaign}
+            if service == "campaigns":
+                assert path == "/json/v501/campaigns"
+                if self.failure == "unavailable-campaigns-v501":
+                    return httpx.Response(404, text="fixture-private-upstream-error")
+                campaign_type = {1: "UNIFIED_CAMPAIGN", 2: "UNKNOWN"}.get(number, "TEXT_CAMPAIGN")
+                entity = {"Id": campaign, "Type": campaign_type}
+            else:
+                entity = {"Id": number, "CampaignId": campaign}
             return httpx.Response(200, json={"result": {collection: [entity]}})
 
         assert request.method == "GET" and "client-login" not in request.headers
@@ -152,7 +159,10 @@ class FixtureAPI(httpx.MockTransport):
             {"metrics": [visits], "dimensions": [{"name": value} for value in group]}
             for group, visits in groups.items()
         ]
-        return httpx.Response(200, json={"data": rows, "sampled": False, "total_rows": len(rows)})
+        return httpx.Response(200, json={
+            "data": rows, "sampled": False, "total_rows": len(rows),
+            "contains_sensitive_data": self.failure == "sensitive-metrika",
+        })
 
 
 class RegistryFixture:
@@ -207,7 +217,8 @@ class RouteStdioTest(RegistryFixture, unittest.IsolatedAsyncioTestCase):
                 scope = {"scope": f"cab-{number}"}
                 with self.subTest(cabinet=number):
                     campaigns = await self.check_read(session, "yd_campaigns_get", scope)
-                    self.assertEqual(json.loads(campaigns), {"Campaigns": [{"Id": 1000 + number}]})
+                    campaign_type = {1: "UNIFIED_CAMPAIGN", 2: "UNKNOWN"}.get(number, "TEXT_CAMPAIGN")
+                    self.assertEqual(json.loads(campaigns), {"Campaigns": [{"Id": 1000 + number, "Type": campaign_type}]})
                     report = await self.check_read(session, "yd_report", {**scope, **REPORT})
                     self.assertIn(f"\n{1000 + number}\t{number}\t3", report)
                     visits = await self.check_read(session, "yd_metrika_report", {**scope, **VISITS})
@@ -233,7 +244,8 @@ class RouteStdioTest(RegistryFixture, unittest.IsolatedAsyncioTestCase):
             )
             self.assertIn("1008", campaigns)
             self.assertEqual(json.loads(stats)["data"][0]["metrics"], [16])
-            self.assertEqual(json.loads(first), {"Campaigns": [{"Id": 1001}]})
+            self.assertIs(json.loads(stats)["contains_sensitive_data"], False)
+            self.assertEqual(json.loads(first), {"Campaigns": [{"Id": 1001, "Type": "UNIFIED_CAMPAIGN"}]})
 
     async def test_scope_and_filter_bypasses_never_call_api(self):
         own = {"scope": "cab-1"}
@@ -351,6 +363,28 @@ class RouteStdioTest(RegistryFixture, unittest.IsolatedAsyncioTestCase):
                 f"(ym:s:lastDirectClickOrder==1001 OR ym:s:lastDirectClickOrder==1101) AND ({PAGE_PREDICATES})",
             )
 
+    async def test_campaign_version_error_never_falls_back_to_v5(self):
+        async with self.connect(FIXTURE_FAILURE="unavailable-campaigns-v501") as session:
+            result = await session.call_tool("yd_campaigns_get", {"scope": "cab-1", "types": ["UNIFIED_CAMPAIGN"]})
+            self.assertTrue(result.isError)
+            self.assertNotIn("fixture-private-upstream-error", result.content[0].text)
+            probe, get = self.requests()
+            self.assertEqual(probe["path"], "/json/v5/clients")
+            self.assertEqual(get["path"], "/json/v501/campaigns")
+            self.assertEqual(get["params"]["SelectionCriteria"], {"Ids": [1001], "Types": ["UNIFIED_CAMPAIGN"]})
+
+    async def test_flagged_metrika_aggregate_is_blocked_over_stdio(self):
+        self.data["landings"]["page-1"] = {
+            "product": "product-1", "entry_pages": [{"domain": "example.test", "path": "/page-1"}],
+        }
+        async with self.connect(FIXTURE_FAILURE="sensitive-metrika") as session:
+            result = await session.call_tool("yd_metrika_report", {**VISITS, "scope": "cab-1"})
+            self.assertTrue(result.isError)
+            self.assertEqual(len(result.content), 1)
+            self.assertEqual(result.content[0].text, "Отчёт Метрики заблокирован: contains_sensitive_data=true.")
+            self.assertEqual([request["path"] for request in self.requests()], ["/stat/v1/data"])
+            self.assertIn("ym:s:startURLDomain=='example.test'", self.requests()[0]["query"]["filters"])
+
     async def test_invalid_scoped_payloads_never_reach_mock_transport(self):
         def fail(_):
             self.fail("Scoped predicate was bypassed")
@@ -375,7 +409,7 @@ class RouteStdioTest(RegistryFixture, unittest.IsolatedAsyncioTestCase):
                 with self.assertRaises(server.RequestDenied):
                     await client.get(url, params=changed, headers=headers)
 
-        url = "https://api.direct.yandex.com/json/v5/campaigns"
+        url = "https://api.direct.yandex.com/json/v501/campaigns"
         headers = {"Authorization": "Bearer fixture-direct-1"}
         async with server._http_client(
             url, headers, operation="get", transport=mock, direct_campaigns=[1001],

@@ -125,6 +125,11 @@ def _metrika_json(text, args):
         data = json.loads(text, object_pairs_hook=_unique_json_keys, parse_constant=_invalid_json_constant)
         if not isinstance(data, dict) or not isinstance(data.get("data"), list):
             raise ReportError(_FORMAT_ERROR)
+        sensitive = data.get("contains_sensitive_data")
+        if sensitive is True:
+            raise ReportError("Отчёт Метрики заблокирован: contains_sensitive_data=true.")
+        if sensitive is not False:
+            raise ReportError("Отчёт Метрики заблокирован: отсутствует корректный флаг contains_sensitive_data.")
         total = data.get("total_rows")
         rows = data["data"]
         if type(total) is not int or total < 0 or type(data.get("sampled")) is not bool:
