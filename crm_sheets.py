@@ -18,7 +18,9 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import CallToolResult, TextContent, Tool, ToolAnnotations
 
-from crm_leads import CRMError, LEADS, LINKS, MANIFEST, _day, check_header, lead_report, parse_manifest, validate_config
+from crm_ad_sources import AdSources, collect_ad_sources
+from crm_leads import CRMError, LEADS, MANIFEST, _day, check_header, lead_report, parse_manifest, parsed_leads, validate_config
+from phase1_routing import PROFILE_ENV, REGISTRY_ENV, Registry
 
 _CONFIG_ENV = "YD_CRM_CONFIG_FILE"
 _OAUTH_URL = "https://oauth2.googleapis.com/token"
@@ -37,6 +39,7 @@ _TOOL = Tool(
             "project": {"type": "string", "maxLength": 64},
             "date_from": {"type": "string", "maxLength": 10},
             "date_to": {"type": "string", "maxLength": 10},
+            "review_offset": {"type": "integer", "minimum": 0, "maximum": 50_000},
         },
     },
     annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False),
@@ -57,6 +60,8 @@ class Settings:
     client_id: str = field(repr=False)
     client_secret: str = field(repr=False)
     refresh_token: str = field(repr=False)
+    review_key: str = field(repr=False)
+    registry: Registry | None = field(default=None, repr=False)
 
     @classmethod
     def from_env(cls, env):
@@ -75,7 +80,11 @@ class Settings:
             credentials = [env[f"YD_CRM_GOOGLE_{field}"] for field in ("CLIENT_ID", "CLIENT_SECRET", "REFRESH_TOKEN")]
             if any(not re.fullmatch(r"[!-~]{1,2048}", value) for value in credentials):
                 raise ValueError
-            return cls(config, *credentials)
+            review_key = env["YD_CRM_REVIEW_KEY"]
+            if not re.fullmatch(r"[a-fA-F0-9]{64}", review_key):
+                raise ValueError
+            registry = Registry.from_env(env) if PROFILE_ENV in env or REGISTRY_ENV in env else None
+            return cls(config, *credentials, review_key, registry)
         except (AttributeError, OSError, KeyError, ValueError, RecursionError):
             raise CRMError("Проверьте закрытую конфигурацию CRM и переменные Google OAuth.") from None
 
@@ -159,7 +168,7 @@ async def _read_table(client, spreadsheet_id, headers, sheet, columns, count):
 async def _report(settings, args, transport):
     cfg = settings.config
     start, end = _day(args["date_from"]), _day(args["date_to"])
-    if args["project"] not in cfg["projects"].values() or start > end:
+    if args["project"] not in cfg["projects"].values() or start > end or type(args.get("review_offset", 0)) is not int:
         raise CRMError("Запрос выходит за пределы разрешённого проекта или периода.")
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     tls.load_verify_locations(cafile=certifi.where())
@@ -170,18 +179,24 @@ async def _report(settings, args, transport):
         token = await _access_token(client, settings)
         headers = {"Authorization": f"Bearer {token}"}
         spreadsheet_id = cfg["spreadsheet_id"]
-        range_manifest = f"manifest!A1:B{len(MANIFEST)}"
+        range_manifest = f"manifest!A1:B{len(MANIFEST) + 1}"
         [before] = await _values(client, spreadsheet_id, headers, range_manifest)
         manifest = parse_manifest(before, cfg["dictionary_version"])
-        _, period, _, _, lead_count, link_count = manifest
+        _, period, zone, _, lead_count = manifest
         if not period[0] <= start <= end <= period[1]:
             raise CRMError("Запрос выходит за пределы разрешённого проекта или периода.")
         rows = await _read_table(client, spreadsheet_id, headers, "leads", LEADS, lead_count)
-        links = await _read_table(client, spreadsheet_id, headers, "links", LINKS, link_count)
         [after] = await _values(client, spreadsheet_id, headers, range_manifest)
         if before != after:
             raise CRMError("Срез CRM изменился во время чтения. Повторите после публикации.")
-    report = lead_report(cfg, manifest, rows, links, **args)
+    leads = parsed_leads(cfg, rows, zone, period)
+    try:
+        sources = await asyncio.wait_for(collect_ad_sources(
+            cfg, settings.registry, leads, project=args["project"], start=start, end=end, zone=zone, transport=transport,
+        ), timeout=60)
+    except asyncio.TimeoutError:
+        sources = AdSources(status=dict.fromkeys(("direct_spend", "utm", "metrika"), "timeout"))
+    report = lead_report(cfg, manifest, leads, sources, settings.review_key, **args)
     result = json.dumps(report, ensure_ascii=False, allow_nan=False)
     if len(result.encode("utf-8")) > _MAX_OUTPUT_BYTES:
         raise CRMError("Отчёт CRM превышает допустимый объём. Сузьте период.")

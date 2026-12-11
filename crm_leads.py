@@ -4,6 +4,7 @@ import re
 from collections import Counter, defaultdict
 from datetime import date, datetime
 from decimal import Decimal
+from hmac import digest
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from jsonschema import Draft202012Validator
@@ -13,13 +14,9 @@ LEADS = (
     "дополнительно об источнике", "roistat", "metrika_client_id",
     "UTM Source", "UTM Medium", "UTM Campaign", "UTM Content", "UTM Term",
 )
-LINKS = (
-    "lead_id", "method", "account", "campaign_id", "ad_id", "proof_id",
-    "roistat", "metrika_client_id", "utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term",
-)
 MANIFEST = (
     "snapshot_id", "schema_version", "state", "exported_at", "timezone",
-    "date_from", "date_to", "dictionary_version", "lead_rows", "link_rows",
+    "date_from", "date_to", "dictionary_version", "lead_rows",
 )
 CHANNELS = ("advertising", "non_advertising", "unknown")
 ATTRIBUTION = ("matched", "ambiguous", "unmatched", "no_evidence")
@@ -69,12 +66,13 @@ _CONFIG_SCHEMA = _object(
     )),
     campaigns=_array(_object(project=_ALIAS, account=_ALIAS, campaign_id=_ID, ad_ids=_array(_ID))),
 )
-_CONFIG_SCHEMA["properties"]["spend"] = _array(_object(
-    project=_ALIAS, account=_ALIAS, campaign_id=_ID, date_from=_TEXT, date_to=_TEXT,
-    amount={"type": "string", "pattern": r"^[0-9]{1,14}(?:\.[0-9]{1,2})?\Z"},
-    currency={"type": "string", "pattern": r"^[A-Z]{3}\Z"},
-    vat={"enum": ["included", "excluded"]},
-))
+_CAMPAIGN = _CONFIG_SCHEMA["properties"]["campaigns"]["items"]
+_CAMPAIGN["properties"].update(
+    direct_scope=_ALIAS, metrika_scope=_ALIAS,
+    metrika_timezone=_TEXT, currency={"type": "string", "pattern": r"^[A-Z]{3}\Z"},
+)
+_CAMPAIGN["dependentRequired"] = {"metrika_scope": ["metrika_timezone"]}
+_CONFIG_SCHEMA["properties"]["visit_lookback_days"] = {"type": "integer", "minimum": 1, "maximum": 30}
 _CONFIG = Draft202012Validator(_CONFIG_SCHEMA)
 
 
@@ -98,14 +96,12 @@ def validate_config(config):
         or any(project not in config["projects"].values() for project, _, _ in campaigns)
     ):
         raise CRMError(_FORMAT)
-    spend_keys = set()
-    for spend in config.get("spend", []):
-        target = (spend["project"], spend["account"], spend["campaign_id"])
-        start, end = _day(spend["date_from"]), _day(spend["date_to"])
-        key = (*target, start, end)
-        if target not in campaigns or start > end or key in spend_keys:
-            raise CRMError(_FORMAT)
-        spend_keys.add(key)
+    for item in config["campaigns"]:
+        if "metrika_timezone" in item:
+            try:
+                ZoneInfo(item["metrika_timezone"])
+            except (ValueError, ZoneInfoNotFoundError):
+                raise CRMError(_FORMAT) from None
     return config
 
 
@@ -126,12 +122,12 @@ def _datetime(value):
 
 
 def parse_manifest(table, dictionary_version):
-    if len(table) != len(MANIFEST) or any(
+    if len(table) not in (len(MANIFEST), len(MANIFEST) + 1) or any(
         not isinstance(row, list) or len(row) != 2 or any(type(cell) is not str for cell in row) for row in table
     ):
         raise CRMError(_FORMAT)
     manifest = dict(table)
-    if set(manifest) != set(MANIFEST) or not PART.fullmatch(manifest["snapshot_id"]):
+    if set(manifest) - {"link_rows"} != set(MANIFEST) or len(manifest) != len(table) or not PART.fullmatch(manifest["snapshot_id"]):
         raise CRMError(_FORMAT)
     if manifest["state"] != "published":
         raise CRMError(_INCOMPLETE)
@@ -145,13 +141,13 @@ def parse_manifest(table, dictionary_version):
     period = (_day(manifest["date_from"]), _day(manifest["date_to"]))
     if exported_at.tzinfo is None or not period[0] <= period[1] <= exported_at.astimezone(zone).date():
         raise CRMError(_FORMAT)
-    counts = []
-    for field in ("lead_rows", "link_rows"):
-        value = manifest[field]
-        if not re.fullmatch(r"[0-9]{1,5}", value) or int(value) > MAX_ROWS:
-            raise CRMError(_FORMAT)
-        counts.append(int(value))
-    return manifest, period, zone, exported_at, *counts
+    if "link_rows" in manifest:
+        # Old manifests remain readable. The former links sheet is never accessed.
+        del manifest["link_rows"]
+    count = manifest["lead_rows"]
+    if not re.fullmatch(r"[0-9]{1,5}", count) or int(count) > MAX_ROWS:
+        raise CRMError(_FORMAT)
+    return manifest, period, zone, exported_at, int(count)
 
 
 def _row(raw, columns):
@@ -168,11 +164,14 @@ def check_header(header, columns):
         raise CRMError(_FORMAT)
 
 
-def _parsed_leads(raw_leads, projects, source_rules, zone, period):
+def parsed_leads(config, raw_leads, zone, period):
+    projects = config["projects"]
+    source_rules = {(rule["source"], rule["detail"]): rule["channel"] for rule in config["source_rules"]}
     grouped = defaultdict(set)
-    for row in raw_leads:
+    for raw in raw_leads:
+        row = _row(raw, LEADS)
         lead_id, created, project, _, source, detail, _, client_id, *_ = row
-        if not PART.fullmatch(lead_id) or project not in projects or (client_id and not DECIMAL.fullmatch(client_id)):
+        if not PART.fullmatch(lead_id) or (client_id and not DECIMAL.fullmatch(client_id)):
             raise CRMError(_FORMAT)
         if "T" not in created and " " not in created:
             day = _day(created)
@@ -181,36 +180,10 @@ def _parsed_leads(raw_leads, projects, source_rules, zone, period):
             day = timestamp.astimezone(zone).date() if timestamp.tzinfo is not None else timestamp.date()
         if not period[0] <= day <= period[1]:
             raise CRMError(_SCOPE)
-        alias = projects[project]
+        alias = projects.get(project) if project else ""
         channel = source_rules.get((source, detail), source_rules.get((source, ""), "unknown"))
         grouped[lead_id].add((alias, day, channel, row))
     return grouped
-
-
-def _confirmed_links(raw_links, leads, campaigns):
-    by_lead = defaultdict(set)
-    methods = defaultdict(set)
-    for row in raw_links:
-        lead_id, method, account, campaign, ad, proof, roistat, client, *utm = row
-        candidates = leads.get(lead_id, ())
-        if not candidates or not PART.fullmatch(proof) or method not in {"utm", "client_id", "roistat"}:
-            raise CRMError(_FORMAT)
-        if len(candidates) != 1:
-            continue
-        project, _, _, lead = next(iter(candidates))
-        ads = campaigns.get((project, account, campaign))
-        if ads is None or (ad and ad not in ads):
-            raise CRMError(_SCOPE)
-        expected = {
-            "utm": all(utm[:3]) and (not ad or bool(utm[3])) and tuple(utm) == lead[8:],
-            "client_id": client and client == lead[7],
-            "roistat": roistat and roistat == lead[6],
-        }
-        if not expected[method]:
-            raise CRMError(_FORMAT)
-        by_lead[lead_id].add((account, campaign, ad))
-        methods[lead_id].add(method)
-    return by_lead, methods
 
 
 def _match(channel, lead, evidence):
@@ -250,16 +223,11 @@ def _increment(counts, category, stage, config):
     counts["trash_leads"] += category == config["trash_category"]
 
 
-def lead_report(config, manifest_data, rows, links, *, project, date_from, date_to):
-    manifest, period, zone, exported_at, _, _ = manifest_data
+def lead_report(config, manifest_data, leads, sources, review_key, *, project, date_from, date_to, review_offset=0):
+    manifest, period, zone, exported_at, _ = manifest_data
     start, end = _day(date_from), _day(date_to)
     if project not in config["projects"].values() or not period[0] <= start <= end <= period[1]:
         raise CRMError(_SCOPE)
-    rules = {(rule["source"], rule["detail"]): rule["channel"] for rule in config["source_rules"]}
-    campaigns = {(item["project"], item["account"], item["campaign_id"]): set(item["ad_ids"]) for item in config["campaigns"]}
-    leads = _parsed_leads((_row(row, LEADS) for row in rows), config["projects"], rules, zone, period)
-    evidence, methods = _confirmed_links((_row(row, LINKS) for row in links), leads, campaigns)
-
     totals = Counter()
     channel_counts = {channel: Counter() for channel in CHANNELS}
     campaign_counts = defaultdict(Counter)
@@ -272,12 +240,17 @@ def lead_report(config, manifest_data, rows, links, *, project, date_from, date_
     gross_uncertain = False
     campaign_residual = 0
     nonpaid_link_conflicts = 0
+    without_project = 0
+    review = []
     for lead_id, variants in leads.items():
+        if all(alias == "" for alias, _, _, _ in variants):
+            without_project += any(start <= day <= end for _, day, _, _ in variants)
         relevant = [(alias, day, channel, row) for alias, day, channel, row in variants if alias == project and start <= day <= end]
         if not relevant:
             continue
         if len(variants) != 1:
             stage_conflicts += 1
+            review.append({"lead_ref": review_ref(review_key, lead_id), "reason": "conflicting_crm_rows"})
             same_membership = len(relevant) == len(variants)
             tests = {config["stages"].get(row[3]) == config["test_category"] for _, _, _, row in variants}
             if same_membership and tests == {False}:
@@ -294,7 +267,10 @@ def lead_report(config, manifest_data, rows, links, *, project, date_from, date_
             unclassified["archived" if stage in config["archived_stages"] else "unknown"] += 1
         if category == config["test_category"]:
             continue
-        channel, match, target = _match(source_channel, row, evidence.get(lead_id))
+        evidence = sources.evidence.get(lead_id, {})
+        channel, match, target = _match(source_channel, row, evidence)
+        if match != "matched" and not (channel == "non_advertising" and not evidence):
+            review.append({"lead_ref": review_ref(review_key, lead_id), "reason": match})
         if source_channel == "non_advertising" and match == "ambiguous":
             nonpaid_link_conflicts += 1
         _increment(totals, category, stage, config)
@@ -303,16 +279,12 @@ def lead_report(config, manifest_data, rows, links, *, project, date_from, date_
         if channel == "advertising" and target is None:
             campaign_residual += 1
         if target is not None:
-            matched_methods.update(methods[lead_id])
+            matched_methods.update({method for methods in evidence.values() for method in methods})
             account, campaign, ad = target
             _increment(campaign_counts[account, campaign], category, stage, config)
             if ad is not None:
                 _increment(ad_counts[account, campaign, ad], category, stage, config)
-    spend_by_campaign = {
-        (item["account"], item["campaign_id"]): item
-        for item in config.get("spend", [])
-        if (item["project"], item["date_from"], item["date_to"]) == (project, date_from, date_to)
-    }
+    spend_by_campaign = sources.spend
     complete_attribution = not (
         stage_conflicts or campaign_residual or nonpaid_link_conflicts or channel_counts["unknown"]["gross_leads"]
     )
@@ -324,7 +296,9 @@ def lead_report(config, manifest_data, rows, links, *, project, date_from, date_
         cost_status = "missing_data"
         if spend is not None:
             cost_status = "incomplete_attribution"
-            if complete_attribution:
+            if not spend["currency"]:
+                cost_status = "currency_unknown"
+            elif complete_attribution:
                 cost_status = "computed"
                 for key, denominator in (
                     ("gross_cpl", counts["gross_leads"]), ("qualified_cpl", counts["qualified_leads"]),
@@ -344,6 +318,8 @@ def lead_report(config, manifest_data, rows, links, *, project, date_from, date_
             "cost_status": cost_status,
             "without_ad": counts["gross_leads"] - sum(ad["gross_leads"] for ad in ads),
         })
+    review.sort(key=lambda item: item["lead_ref"])
+    review_end = review_offset + 300
     return {
         "project": project, "date_from": date_from, "date_to": date_to,
         "exported_at": exported_at.isoformat(), "dictionary_version": manifest["dictionary_version"],
@@ -360,6 +336,13 @@ def lead_report(config, manifest_data, rows, links, *, project, date_from, date_
             "non_advertising_source_conflicts": nonpaid_link_conflicts,
             "campaigns": aggregated,
         },
-        "coverage": {"conflicting_leads": stage_conflicts, "breakdowns_partial": bool(stage_conflicts),
+        "review": review[review_offset:review_end],
+        "review_total": len(review),
+        "review_next_offset": review_end if review_end < len(review) else None,
+        "coverage": {"conflicting_leads": stage_conflicts, "leads_without_project": without_project,
+                     "breakdowns_partial": bool(stage_conflicts), "ad_sources": sources.status,
                      "campaign_spend_available": bool(spend_by_campaign)},
     }
+
+def review_ref(key, lead_id):
+    return digest(key.encode(), lead_id.encode(), "sha256").hex()[:32]

@@ -17,11 +17,16 @@ from mcp.client.stdio import stdio_client
 from mcp.shared.memory import create_connected_server_and_client_session
 
 import crm_sheets
-from crm_leads import CRMError, LEADS, LINKS, validate_config
+from crm_leads import CRMError, LEADS, review_ref, validate_config
+from phase1_routing import Counter, Registry, Scope
+from datetime import date
 
 ARGS = {"project": "demo", "date_from": "2026-12-01", "date_to": "2026-12-10"}
 CLIENT = "98765432109876543210"
 PRIVATE_MARKER = "fixture-contact@example.test"
+REVIEW_KEY = "a" * 64
+UTM_FIRST = ("yandex", "cpc", "fixture-campaign", "fixture-ad", "fixture-term")
+UTM_SECOND = ("yandex", "cpc", "other-campaign", "other-ad", "")
 
 
 def fixture_config():
@@ -43,38 +48,38 @@ def fixture_config():
             {"source": "WEB", "detail": "PAID", "channel": "advertising"},
         ],
         "campaigns": [
-            {"project": "demo", "account": "demo-cab", "campaign_id": "101", "ad_ids": ["201", "202"]},
-            {"project": "demo", "account": "demo-cab", "campaign_id": "102", "ad_ids": ["203"]},
+            {"project": "demo", "account": "demo-cab", "campaign_id": "101", "ad_ids": ["201", "202"], "currency": "RUB",
+             "metrika_scope": "demo-cab", "metrika_timezone": "Europe/Moscow"},
+            {"project": "demo", "account": "demo-cab", "campaign_id": "102", "ad_ids": ["203"], "currency": "RUB",
+             "metrika_scope": "demo-cab", "metrika_timezone": "Europe/Moscow"},
         ],
     })
 
 
 def settings(config=None):
-    return crm_sheets.Settings(config or fixture_config(), "fake-app", "fake-secret", "fake-refresh")
+    account = Scope(
+        501, "fixture-login", "fixture-direct", "demo", "landing", (), (("example.test", "/landing"),),
+        (101, 102), (101, 102), date(2026, 11, 1), date(2026, 12, 31),
+        {202: Counter(202, "fixture-metrika", frozenset())},
+    )
+    registry = Registry({"demo-cab": account})
+    return crm_sheets.Settings(config or fixture_config(), "fake-app", "fake-secret", "fake-refresh", REVIEW_KEY, registry)
 
 
 def lead(lead_id, stage="OPEN", source="WEB", detail="PAID", *, project="DEMO", client="", roistat="", utm=()):
     return [lead_id, "2026-12-04T15:00:00+03:00", project, stage, source, detail, roistat, client, *utm]
 
 
-def link(lead_id, method, campaign, ad="", *, client="", roistat="", utm=()):
-    return [lead_id, method, "demo-cab", campaign, ad, "fixture-proof", roistat, client, *utm]
-
-
 class Fixture:
     def __init__(self):
-        utm = ("yandex", "cpc", "fixture-campaign", "fixture-ad", "fixture-term")
-        first = lead("lead-a", "QUAL-1", utm=utm)
+        first = lead("lead-a", "QUAL-1", utm=UTM_FIRST)
         self.rows = [
-            first, first.copy(), lead("lead-b", "QUAL-2", client=CLIENT), lead("lead-c", "TRASH", roistat="click-1"),
+            first, first.copy(), lead("lead-b", "QUAL-2", client=CLIENT, utm=UTM_SECOND),
+            lead("lead-c", "TRASH", roistat="12345"),
             lead("lead-d", "DUP"), lead("lead-e", "TEST"), lead("lead-f", "ARCHIVED", detail=""),
             lead("lead-g", "UNLISTED", source=PRIVATE_MARKER, detail=""),
             lead("lead-h", source="WEB", detail=""), lead("lead-i", project="OTHER"),
-        ]
-        self.links = [
-            link("lead-a", "utm", "101", "201", utm=utm),
-            link("lead-b", "client_id", "101", "202", client=CLIENT),
-            link("lead-c", "roistat", "102", roistat="click-1"),
+            lead("lead-j", project=""), lead("lead-j", project=""),
         ]
         self.calls = []
         self.manifest_calls = 0
@@ -82,13 +87,64 @@ class Fixture:
         self.token_scope = crm_sheets._READONLY_SCOPE
         self.wrong_file = False
         self.extra_row = False
+        self.conflicting_visits = False
+        self.no_direct_costs = False
+        self.visit_after_lead = False
+
+    def yandex(self, request):
+        path = request.url.path
+        if request.url.host == "api.direct.yandex.com":
+            assert request.headers["authorization"] == "Bearer fixture-direct"
+            assert request.headers["Client-Login"] == "fixture-login"
+            assert request.method == "POST"
+            body = json.loads(request.content)
+            if path == "/json/v5/clients":
+                assert body == {"method": "get", "params": {"FieldNames": ["ClientId"]}}
+                return httpx.Response(200, json={"result": {"Clients": [{"ClientId": 501}]}})
+            if path == "/json/v5/reports":
+                assert body["params"]["FieldNames"] == ["Date", "CampaignId", "Cost"]
+                assert body["params"]["SelectionCriteria"]["Filter"][0]["Values"] == ["101", "102"]
+                if self.no_direct_costs:
+                    return httpx.Response(403, text="fake-secret")
+                return httpx.Response(200, text="Date\tCampaignId\tCost\n2026-12-04\t101\t100.00\n2026-12-04\t102\t10.00\n",
+                                      headers={"Content-Type": "text/tab-separated-values"})
+            assert path == "/json/v501/ads" and body["method"] == "get"
+            assert body["params"]["SelectionCriteria"]["CampaignIds"] == [101, 102]
+            return httpx.Response(200, json={"result": {"Ads": [
+                {"Id": 201, "CampaignId": 101, "TextAd": {"Href": "https://example.test/landing?utm_source=yandex"
+                     "&utm_medium=cpc&utm_campaign=fixture-campaign&utm_content=fixture-ad&utm_term={keyword}"}},
+                {"Id": 202, "CampaignId": 101, "TextAd": {"Href": "https://example.test/landing"}},
+                {"Id": 203, "CampaignId": 102},
+            ]}})
+        assert request.url.host == "api-metrika.yandex.net" and request.method == "GET"
+        assert request.headers["authorization"] == "OAuth fixture-metrika"
+        query = request.url.params
+        assert query["id"] == "202"
+        filters = query["filters"]
+        assert "ym:s:startURLDomain=='example.test' AND ym:s:startURLPath=='/landing'" in filters
+        order = re.search(r"lastDirectClickOrder==(\d+)", filters)[1]
+        rows = []
+        if "clientID==" in filters and (order == "101" or self.conflicting_visits):
+            assert f"clientID=={CLIENT}" in filters
+            rows.append({"dimensions": [
+                {"id": CLIENT}, {"name": "2026-12-05 12:00:00" if self.visit_after_lead else "2026-12-03 12:00:00"}, {"id": order},
+                {"id": "202" if order == "101" else "203"},
+                {"name": "https://example.test/landing?utm_source=yandex&utm_medium=cpc"
+                         "&utm_campaign=other-campaign&utm_content=other-ad"},
+            ]})
+        if "roistat_visit=12345" in filters and order == "102":
+            rows.append({"dimensions": [
+                {"id": "123456789012345678"}, {"name": "2026-12-03 13:00:00"}, {"id": order}, {},
+                {"name": "https://example.test/landing?roistat_visit=12345"},
+            ]})
+        return httpx.Response(200, json={"data": rows, "sampled": False, "total_rows": len(rows), "contains_sensitive_data": True})
 
     def manifest(self):
         return [
             ["snapshot_id", "fixture-snapshot"], ["schema_version", "1"], ["state", "published"],
             ["exported_at", "2026-12-11T01:00:00+03:00"], ["timezone", "Europe/Moscow"],
             ["date_from", ARGS["date_from"]], ["date_to", ARGS["date_to"]], ["dictionary_version", "fixture-v1"],
-            ["lead_rows", str(len(self.rows))], ["link_rows", str(len(self.links))],
+            ["lead_rows", str(len(self.rows))], ["link_rows", "0"],
         ]
 
     def respond(self, request):
@@ -102,6 +158,8 @@ class Fixture:
             return httpx.Response(200, json={
                 "token_type": "Bearer", "access_token": "fixture-access", "scope": self.token_scope,
             })
+        if request.url.host != "sheets.googleapis.com":
+            return self.yandex(request)
         assert request.method == "GET"
         assert request.url.host == "sheets.googleapis.com"
         assert request.url.path == "/v4/spreadsheets/synthetic-sheet/values:batchGet"
@@ -110,11 +168,10 @@ class Fixture:
         ranges = request.url.params.get_list("ranges")
         batches = []
         for cursor in ranges:
-            sheet, start, end = re.fullmatch(r"(manifest|leads|links)!A(\d+):[BM](\d+)", cursor).groups()
+            sheet, start, end = re.fullmatch(r"(manifest|leads)!A(\d+):[BM](\d+)", cursor).groups()
             rows = {
                 "manifest": self.manifest(),
                 "leads": [list(LEADS), *self.rows],
-                "links": [list(LINKS), *self.links],
             }[sheet]
             if sheet == "manifest":
                 self.manifest_calls += 1
@@ -162,18 +219,24 @@ class CRMTest(unittest.IsolatedAsyncioTestCase):
         attribution = report["attribution"]
         self.assertEqual(attribution["statuses"], {"matched": 3, "ambiguous": 0, "unmatched": 0, "no_evidence": 4})
         self.assertEqual(attribution["advertising_without_campaign"], 1)
-        self.assertEqual(attribution["confirmed_methods"], {"utm": 1, "client_id": 1, "roistat": 1})
+        self.assertEqual(attribution["confirmed_methods"], {"utm": 2, "client_id": 1, "roistat": 1})
         first, second = attribution["campaigns"]
         self.assertEqual(first["qualified_leads"], 2)
         self.assertEqual([ad["ad_id"] for ad in first["ads"]], ["201", "202"])
         self.assertEqual(second["without_ad"], 1)
+        self.assertEqual(report["coverage"]["leads_without_project"], 1)
+        self.assertEqual(report["review_total"], 2)
+        self.assertCountEqual(report["review"], [
+            {"lead_ref": review_ref(REVIEW_KEY, "lead-d"), "reason": "no_evidence"},
+            {"lead_ref": review_ref(REVIEW_KEY, "lead-g"), "reason": "no_evidence"},
+        ])
         for secret in (CLIENT, PRIVATE_MARKER, "lead-a", "fixture-proof", "synthetic-sheet", "fixture-campaign"):
             self.assertNotIn(secret, text)
 
     async def test_missing_evidence_and_conflicts_do_not_fabricate_attribution(self):
         fixture = Fixture()
-        fixture.rows.append(lead("lead-z", utm=("yandex", "cpc", "fixture-campaign", "fixture-ad")))
-        fixture.links.append(link("lead-b", "client_id", "102", client=CLIENT))
+        fixture.rows.append(lead("lead-z", utm=("yandex", "cpc", "unmatched-campaign", "fixture-ad")))
+        fixture.conflicting_visits = True
         fixture.rows.append(lead("lead-h", "QUAL-1", detail=""))
         async with self.connect(fixture) as session:
             result = await session.call_tool("crm_lead_quality_report", ARGS)
@@ -186,23 +249,47 @@ class CRMTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["attribution"]["statuses"]["ambiguous"], 1)
         self.assertEqual(report["attribution"]["advertising_without_campaign"], 3)
 
-    async def test_campaign_costs_need_approved_matching_spend_and_complete_attribution(self):
+    async def test_campaign_costs_are_loaded_and_unavailable_source_stays_unknown(self):
         fixture = Fixture()
-        config = fixture_config()
-        config["spend"] = [{
-            **ARGS, "account": "demo-cab", "campaign_id": "101", "amount": "100.00", "currency": "RUB",
-            "vat": "included",
-        }]
-        async with self.connect(fixture, validate_config(config)) as session:
+        async with self.connect(fixture) as session:
             result = await session.call_tool("crm_lead_quality_report", ARGS)
             parsed = json.loads(result.content[0].text)
             self.assertEqual(parsed["attribution"]["campaigns"][0]["cost_status"], "incomplete_attribution")
+            self.assertEqual(parsed["attribution"]["campaigns"][0]["spend"]["amount"], "100.00")
             self.assertIsNone(parsed["attribution"]["campaigns"][0]["gross_cpl"])
             fixture.rows = [row for row in fixture.rows if row[0] not in {"lead-d", "lead-g"}]
             result = await session.call_tool("crm_lead_quality_report", ARGS)
             campaign = json.loads(result.content[0].text)["attribution"]["campaigns"][0]
             self.assertEqual(campaign["gross_cpl"], "50.00")
             self.assertEqual(campaign["qualified_cpl"], "50.00")
+            fixture.no_direct_costs = True
+            result = await session.call_tool("crm_lead_quality_report", ARGS)
+            parsed = json.loads(result.content[0].text)
+            self.assertEqual(parsed["coverage"]["ad_sources"]["direct_spend"], "incomplete")
+            self.assertIsNone(parsed["attribution"]["campaigns"][0]["spend"])
+
+    async def test_visit_after_creation_is_not_attributed(self):
+        fixture = Fixture()
+        fixture.visit_after_lead = True
+        async with self.connect(fixture) as session:
+            result = await session.call_tool("crm_lead_quality_report", ARGS)
+        self.assertFalse(result.isError, result.content)
+        report = json.loads(result.content[0].text)
+        self.assertIn({"lead_ref": review_ref(REVIEW_KEY, "lead-b"), "reason": "unmatched"}, report["review"])
+        self.assertEqual(report["attribution"]["confirmed_methods"]["client_id"], 0)
+
+    async def test_out_of_scope_ad_campaign_stays_unavailable(self):
+        fixture = Fixture()
+        config = fixture_config()
+        config["campaigns"][0]["campaign_id"] = "999"
+        async with self.connect(fixture, validate_config(config)) as session:
+            result = await session.call_tool("crm_lead_quality_report", ARGS)
+        self.assertFalse(result.isError, result.content)
+        report = json.loads(result.content[0].text)
+        self.assertEqual(report["quality"]["gross_leads"], 7)
+        self.assertEqual(report["coverage"]["ad_sources"]["direct_spend"], "scope_unavailable")
+        self.assertEqual(report["attribution"]["campaigns"], [])
+        self.assertFalse(any(host.endswith("yandex.com") or host.endswith("yandex.net") for _, host, _ in fixture.calls))
 
     async def test_wrong_range_scope_and_untrusted_inputs_fail_safely(self):
         fixture = Fixture()
@@ -227,8 +314,6 @@ class CRMTest(unittest.IsolatedAsyncioTestCase):
             lambda item: setattr(item, "extra_row", True),
             lambda item: item.rows[2].__setitem__(7, 98765432109876540000),
             lambda item: item.rows[1].__setitem__(4, "=FORMULA()"),
-            lambda item: item.links[0].__setitem__(3, "999"),
-            lambda item: item.links[1].__setitem__(7, "1234"),
         ):
             fixture = Fixture()
             modify(fixture)
@@ -247,6 +332,7 @@ class CRMTest(unittest.IsolatedAsyncioTestCase):
             env = {
                 "YD_CRM_CONFIG_FILE": str(path), "YD_CRM_GOOGLE_CLIENT_ID": "fake-app",
                 "YD_CRM_GOOGLE_CLIENT_SECRET": "fake-secret", "YD_CRM_GOOGLE_REFRESH_TOKEN": "fake-refresh",
+                "YD_CRM_REVIEW_KEY": REVIEW_KEY,
             }
             self.assertEqual(crm_sheets.Settings.from_env(env).config, config)
             path.chmod(0o644)

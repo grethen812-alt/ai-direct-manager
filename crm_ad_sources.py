@@ -1,0 +1,348 @@
+"""Private acquisition of scoped Yandex evidence and campaign expenses for CRM."""
+
+import csv
+import io
+import json
+from collections import defaultdict
+from dataclasses import dataclass, field
+from datetime import datetime, timedelta
+from decimal import Decimal
+from urllib.parse import parse_qs, urlsplit
+from zoneinfo import ZoneInfo
+
+import httpx
+
+from crm_leads import DECIMAL, DIRECT_ID, _datetime
+from phase1_metrika import report_query
+from phase1_readonly import (
+    _DIRECT, _METRIKA, _check_direct_result, _direct_headers, _direct_json, _direct_report,
+    _http_client, _require_direct_cabinet,
+)
+from phase1_reports import MAX_DAYS, MAX_RETRY_SECONDS, MAX_ROWS, _body, _unique_json_keys
+from phase1_routing import _MAX_FILTER_CONDITIONS, _MAX_FILTER_LENGTH, _visit_filter
+
+_UTM = ("utm_source", "utm_medium", "utm_campaign", "utm_content", "utm_term")
+_VISIT_FIELDS = (
+    "ym:s:clientID", "ym:s:dateTime", "ym:s:lastDirectClickOrder",
+    "ym:s:lastDirectClickBanner", "ym:s:startURL",
+)
+_AD_PARAMS = {
+    "FieldNames": ["Id", "CampaignId"],
+    "TextAdFieldNames": ["Href"], "ResponsiveAdFieldNames": ["Href"],
+}
+
+
+@dataclass
+class AdSources:
+    evidence: dict = field(default_factory=lambda: defaultdict(lambda: defaultdict(set)))
+    spend: dict = field(default_factory=dict)
+    status: dict = field(default_factory=lambda: {"direct_spend": "not_configured", "utm": "not_configured", "metrika": "not_configured"})
+
+
+def _values_from_url(url):
+    query = parse_qs(urlsplit(url).query, keep_blank_values=True, max_num_fields=100)
+    return {key: values[0] for key, values in query.items() if len(values) == 1}
+
+
+def _landing_allowed(scope, url):
+    parsed = urlsplit(url)
+    return (
+        parsed.scheme in {"http", "https"} and parsed.hostname is not None
+        and (not scope.entry_urls or url in scope.entry_urls)
+        and (not scope.entry_pages or (parsed.hostname, parsed.path) in scope.entry_pages)
+    )
+
+
+def _scope_campaigns(config, registry, project, start, end):
+    grouped = defaultdict(list)
+    seen = set()
+    for item in config["campaigns"]:
+        if item["project"] != project:
+            continue
+        name = item.get("direct_scope", item["account"])
+        scope = registry.scopes.get(name)
+        campaign = int(item["campaign_id"])
+        if (
+            scope is None or scope.product not in (None, project) or campaign not in scope.direct_campaign_ids
+            or not scope.valid_from <= start <= end <= scope.valid_to
+        ):
+            raise ValueError
+        if (scope.client_id, campaign) in seen:
+            raise ValueError
+        seen.add((scope.client_id, campaign))
+        metrika_name = item.get("metrika_scope")
+        if metrika_name:
+            metrika_scope = registry.scopes.get(metrika_name)
+            if (
+                metrika_scope is None or metrika_scope.product != project or campaign not in metrika_scope.campaign_ids
+                or metrika_scope.client_id != scope.client_id or not metrika_scope.counters
+                or not metrika_scope.valid_from <= start <= end <= metrika_scope.valid_to
+            ):
+                raise ValueError
+        grouped[name].append(item)
+    return grouped
+
+
+async def _campaign_costs(scope, items, start, end, transport):
+    ids = sorted(int(item["campaign_id"]) for item in items)
+    costs = dict.fromkeys(map(str, ids), Decimal(0))
+    headers = _direct_headers(scope)
+    for offset in range(0, len(ids), MAX_ROWS):
+        batch = ids[offset:offset + MAX_ROWS]
+        max_days = min(MAX_DAYS, MAX_ROWS // len(batch))
+        first = start
+        while first <= end:
+            last = min(first + timedelta(days=max_days - 1), end)
+            raw = await _direct_report(scope, headers, transport, {
+                "date_from": first.isoformat(), "date_to": last.isoformat(),
+                "campaign_ids": batch, "report_type": "CAMPAIGN_PERFORMANCE_REPORT",
+                "field_names": ["Date", "CampaignId", "Cost"],
+            }, batch)
+            seen = set()
+            for row in csv.DictReader(io.StringIO(raw), delimiter="\t"):
+                day, campaign = row["Date"], row["CampaignId"]
+                amount = Decimal(row["Cost"])
+                if (
+                    not first.isoformat() <= day <= last.isoformat() or (day, campaign) in seen
+                    or not amount.is_finite() or amount < 0
+                ):
+                    raise ValueError
+                seen.add((day, campaign))
+                costs[campaign] += amount
+            first = last + timedelta(days=1)
+    return {
+        (item["account"], item["campaign_id"]): {
+            "amount": str(costs[item["campaign_id"]]), "currency": item.get("currency"), "vat": "included",
+        }
+        for item in items
+    }
+
+
+async def _ads_catalog(scope, items, transport):
+    campaigns = {int(item["campaign_id"]): item for item in items}
+    headers = _direct_headers(scope)
+    catalog = []
+    await _require_direct_cabinet(scope, headers, transport, max_wait=MAX_RETRY_SECONDS)
+    url = f"{_DIRECT}/v501/ads"
+    ids = sorted(campaigns)
+    for index in range(0, len(ids), 100):
+        batch = ids[index:index + 100]
+        offset = 0
+        async with _http_client(url, headers, operation="get", transport=transport, direct_campaigns=batch) as client:
+            while True:
+                data = await _direct_json(url, headers, {
+                    **_AD_PARAMS, "SelectionCriteria": {"CampaignIds": batch}, "Page": {"Offset": offset, "Limit": 500},
+                }, client, max_wait=MAX_RETRY_SECONDS)
+                _check_direct_result(data, "ads", batch)
+                for ad in data["result"]["Ads"]:
+                    item = campaigns[ad["CampaignId"]]
+                    ad_id = str(ad["Id"])
+                    if not DIRECT_ID.fullmatch(ad_id) or (item["ad_ids"] and ad_id not in item["ad_ids"]):
+                        continue
+                    target = (item["account"], item["campaign_id"], ad_id)
+                    for key in ("TextAd", "ResponsiveAd"):
+                        href = (ad.get(key) or {}).get("Href")
+                        if isinstance(href, str) and _landing_allowed(scope, href):
+                            query = _values_from_url(href)
+                            for param, value in query.items():
+                                query[param] = value.replace("{campaign_id}", target[1]).replace("{ad_id}", target[2])
+                            catalog.append((target, query))
+                more = data["result"].get("LimitedBy")
+                if more is None:
+                    break
+                if type(more) is not int or more <= offset:
+                    raise ValueError
+                offset = more
+    return catalog
+
+
+def _utm_match(row, query):
+    supplied = row[8:]
+    return all(supplied[:3]) and all(supplied[index] == query.get(key) for index, key in enumerate(_UTM[:3]))
+
+
+def _utm_targets(row, catalog):
+    for (account, campaign, ad), query in catalog:
+        if _utm_match(row, query):
+            content = row[11]
+            term = row[12]
+            if term and query.get("utm_term") and "{" not in query["utm_term"] and term != query["utm_term"]:
+                continue
+            yield account, campaign, ad if content and content == query.get("utm_content") else ""
+
+
+def _timestamp(value, zone):
+    dt = _datetime(value)
+    return dt if dt.tzinfo else dt.replace(tzinfo=zone)
+
+
+async def _visit_rows(scope, item, counter, keys, first, last, transport, *, by_roistat):
+    campaign = item["campaign_id"]
+    base = _visit_filter([int(campaign)], scope.entry_urls, scope.entry_pages)
+    predicates = (
+        [f"ym:s:startURL=@'roistat_visit={value}'" for value in keys] if by_roistat
+        else [f"ym:s:clientID=={value}" for value in keys]
+    )
+    filters = base + " AND (" + " OR ".join(predicates) + ")"
+    if (
+        1 + len(scope.entry_urls) + 2 * len(scope.entry_pages) + len(keys) > _MAX_FILTER_CONDITIONS
+        or len(filters) > _MAX_FILTER_LENGTH
+    ):
+        raise ValueError
+    url = f"{_METRIKA}/stat/v1/data"
+    headers = {"Authorization": f"OAuth {counter.token}", "Accept-Encoding": "identity"}
+    offset, expected_total = 1, None
+    while True:
+        params = report_query({
+            "counter_id": counter.id, "metrics": ["ym:s:visits"], "dimensions": list(_VISIT_FIELDS),
+            "date1": first.isoformat(), "date2": last.isoformat(), "filters": filters,
+            "limit": MAX_ROWS, "offset": offset, "sort": list(_VISIT_FIELDS),
+        })
+        async with _http_client(
+            url, headers, operation="metrika", transport=transport,
+            counter_id=counter.id, metrika_query=httpx.QueryParams(params),
+        ) as client:
+            async with client.stream("GET", url, headers=headers, params=params, timeout=30) as response:
+                raw = await _body(response, {"application/json"})
+        page = json.loads(raw, object_pairs_hook=_unique_json_keys)
+        rows, total = page["data"], page["total_rows"]
+        if (
+            page.get("sampled") is not False or page.get("total_rows_rounded", False)
+            or type(total) is not int or total < 0 or (expected_total is not None and total != expected_total)
+            or not isinstance(rows, list) or len(rows) != min(MAX_ROWS, max(0, total - offset + 1))
+        ):
+            raise ValueError
+        expected_total = total
+        for row in rows:
+            client, dt, order, ad, url_label = row["dimensions"]
+            client_id = str(client.get("id") or client.get("name") or "")
+            campaign_id = str(order.get("id") or "")
+            ad_id = str(ad.get("id") or "")
+            landing = url_label.get("name")
+            if (not by_roistat and client_id not in keys) or (campaign_id and campaign_id != campaign):
+                raise ValueError
+            # A native privacy-suppressed URL cannot establish the corroborating link.
+            if campaign_id and isinstance(landing, str) and landing.startswith(("https://", "http://")):
+                if not _landing_allowed(scope, landing):
+                    raise ValueError
+                values = _values_from_url(landing)
+                key = values.get("roistat_visit") if by_roistat else client_id
+                if key in keys and dt.get("name"):
+                    yield key, dt["name"], ad_id if DIRECT_ID.fullmatch(ad_id) else "", values
+        offset += len(rows)
+        if offset > total:
+            return
+
+
+async def _visit_evidence(scope, item, candidates, earliest, latest, lookback, crm_zone, transport, *, by_roistat=False):
+    if not candidates:
+        return []
+    zone = ZoneInfo(item["metrika_timezone"])
+    first = max(scope.valid_from, earliest - timedelta(days=lookback + 1))
+    last = min(scope.valid_to, latest + timedelta(days=1), datetime.now(zone).date())
+    if first > last:
+        return []
+    matches = []
+    client_ids = sorted(candidates)
+    batch_size = min(10, _MAX_FILTER_CONDITIONS - 1 - len(scope.entry_urls) - 2 * len(scope.entry_pages))
+    if batch_size < 1:
+        raise ValueError
+    for counter in scope.counters.values():
+        for offset in range(0, len(client_ids), batch_size):
+            ids = client_ids[offset:offset + batch_size]
+            async for client, when, ad, query in _visit_rows(
+                scope, item, counter, ids, first, last, transport, by_roistat=by_roistat,
+            ):
+                visit_time = _timestamp(when, zone)
+                if item["ad_ids"] and ad not in item["ad_ids"]:
+                    ad = ""
+                target = (item["account"], item["campaign_id"], ad)
+                for day, lead_id, row in candidates[client]:
+                    created = _timestamp(row[1], crm_zone)
+                    if visit_time.astimezone(crm_zone).date() < day - timedelta(days=lookback) or visit_time >= created:
+                        continue
+                    methods = set()
+                    if not by_roistat and _utm_match(row, query) and all(
+                        not row[i + 8] or row[i + 8] == query.get(key) for i, key in enumerate(_UTM)
+                    ):
+                        methods.update(("client_id", "utm"))
+                    if row[6] and row[6] == query.get("roistat_visit"):
+                        methods.add("roistat")
+                        if not by_roistat:
+                            methods.add("client_id")
+                    if methods:
+                        matches.append((lead_id, target, methods))
+    return matches
+
+
+async def collect_ad_sources(config, registry, leads, *, project, start, end, zone, transport=None):
+    sources = AdSources()
+    if registry is None:
+        return sources
+    try:
+        scopes = _scope_campaigns(config, registry, project, start, end)
+    except ValueError:
+        sources.status.update(direct_spend="scope_unavailable", utm="scope_unavailable", metrika="scope_unavailable")
+        return sources
+    if not scopes:
+        return sources
+
+    campaign_projects = defaultdict(set)
+    for item in config["campaigns"]:
+        campaign_projects[item["campaign_id"]].add(item["project"])
+    utm_ok = spend_ok = visit_ok = True
+    visit_configured = False
+    catalog = []
+    visits = []
+    candidates = defaultdict(list)
+    roistat_candidates = defaultdict(list)
+    current = {}
+    for lead_id, variants in leads.items():
+        if len(variants) == 1:
+            alias, day, _, row = next(iter(variants))
+            if alias == project and start <= day <= end and config["stages"].get(row[3]) != config["test_category"]:
+                current[lead_id] = row
+                if row[7] and (row[6] or all(row[8:11])):
+                    candidates[row[7]].append((day, lead_id, row))
+                elif DECIMAL.fullmatch(row[6]):
+                    roistat_candidates[row[6]].append((day, lead_id, row))
+    for name, items in scopes.items():
+        scope = registry.scopes[name]
+        single_product = [item for item in items if len(campaign_projects[item["campaign_id"]]) == 1]
+        if len(single_product) != len(items):
+            spend_ok = False
+        if single_product:
+            try:
+                sources.spend.update(await _campaign_costs(scope, single_product, start, end, transport))
+            except Exception:
+                spend_ok = False
+        if current:
+            try:
+                catalog.extend(await _ads_catalog(scope, items, transport))
+            except Exception:
+                utm_ok = False
+        for item in items:
+            if "metrika_scope" not in item:
+                continue
+            visit_configured = True
+            try:
+                for by_roistat, keys in ((False, candidates), (True, roistat_candidates)):
+                    visits.extend(await _visit_evidence(
+                        registry.scopes[item["metrika_scope"]], item, keys, start, end,
+                        config.get("visit_lookback_days", 7), zone, transport, by_roistat=by_roistat,
+                    ))
+            except Exception:
+                visit_ok = False
+
+    sources.status["direct_spend"] = "available" if spend_ok else "incomplete"
+    sources.status["utm"] = "available" if utm_ok else "incomplete"
+    if visit_configured:
+        sources.status["metrika"] = "available" if visit_ok else "incomplete"
+    if utm_ok:
+        for lead_id, row in current.items():
+            for target in _utm_targets(row, catalog):
+                sources.evidence[lead_id][target].add("utm")
+    if visit_ok:
+        for lead_id, target, methods in visits:
+            sources.evidence[lead_id][target].update(methods)
+    return sources
