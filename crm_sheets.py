@@ -152,12 +152,16 @@ async def _read_table(client, spreadsheet_id, headers, sheet, columns, count):
         raise CRMError("Не найден заголовок подготовленной таблицы CRM.")
     check_header(header[0], columns)
     rows = []
-    for start in range(2, count + 2, _PAGE_ROWS):
-        end = min(start + _PAGE_ROWS - 1, count + 1)
-        [page] = await _values(client, spreadsheet_id, headers, f"{sheet}!A{start}:{last_column}{end}")
-        if len(page) != end - start + 1:
-            raise CRMError("Число строк CRM не совпадает с опубликованным срезом.")
-        rows.extend(page)
+    windows = [(start, min(start + _PAGE_ROWS - 1, count + 1)) for start in range(2, count + 2, _PAGE_ROWS)]
+    for offset in range(0, len(windows), 4):
+        batch = windows[offset:offset + 4]
+        pages = await _values(client, spreadsheet_id, headers, *(
+            f"{sheet}!A{start}:{last_column}{end}" for start, end in batch
+        ))
+        for (start, end), page in zip(batch, pages):
+            if len(page) != end - start + 1:
+                raise CRMError("Число строк CRM не совпадает с опубликованным срезом.")
+            rows.extend(page)
     sentinel = count + 2
     [extra] = await _values(client, spreadsheet_id, headers, f"{sheet}!A{sentinel}:{last_column}{sentinel}")
     if extra:

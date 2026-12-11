@@ -23,6 +23,7 @@ ATTRIBUTION = ("matched", "ambiguous", "unmatched", "no_evidence")
 PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 DIRECT_ID = re.compile(r"[1-9][0-9]{0,18}")
 DECIMAL = re.compile(r"[0-9]{1,20}")
+_MAX_CLIENT_ID = 2**64 - 1
 MAX_ROWS = 50_000
 
 
@@ -86,7 +87,6 @@ def validate_config(config):
         len(disqualifying) != 2 or not (disqualifying | set(stages.values())) <= categories
         or stages.keys() & set(config["archived_stages"])
         or any(stage not in stages or stages[stage] in disqualifying for stage in config["qualified_stages"])
-        or len(config["projects"]) != len(set(config["projects"].values()))
     ):
         raise CRMError(_FORMAT)
     rules = {(rule["source"], rule["detail"]) for rule in config["source_rules"]}
@@ -150,13 +150,21 @@ def parse_manifest(table, dictionary_version):
     return manifest, period, zone, exported_at, int(count)
 
 
-def _row(raw, columns):
+def _row(raw, columns, *, tolerate_ids=False):
     if not isinstance(raw, list) or len(raw) > len(columns):
         raise CRMError(_FORMAT)
     padded = [*raw, *[""] * (len(columns) - len(raw))]
-    if any(type(value) is not str or len(value) > 512 or value.lstrip().startswith("=") for value in padded):
-        raise CRMError(_FORMAT)
-    return tuple(value.strip() for value in padded)
+    result = []
+    for index, value in enumerate(padded):
+        if type(value) is str and len(value) <= 512 and not value.lstrip().startswith("="):
+            result.append(value.strip())
+        elif tolerate_ids and index in (0, 7):
+            # A number or formula might already have lost precision in Sheets.
+            # Do not stringify it or retain the original value.
+            result.append(None)
+        else:
+            raise CRMError(_FORMAT)
+    return tuple(result)
 
 
 def check_header(header, columns):
@@ -168,11 +176,14 @@ def parsed_leads(config, raw_leads, zone, period):
     projects = config["projects"]
     source_rules = {(rule["source"], rule["detail"]): rule["channel"] for rule in config["source_rules"]}
     grouped = defaultdict(set)
-    for raw in raw_leads:
-        row = _row(raw, LEADS)
+    for sheet_row, raw in enumerate(raw_leads, 2):
+        row = _row(raw, LEADS, tolerate_ids=True)
         lead_id, created, project, _, source, detail, _, client_id, *_ = row
-        if not PART.fullmatch(lead_id) or (client_id and not DECIMAL.fullmatch(client_id)):
-            raise CRMError(_FORMAT)
+        if not lead_id or not PART.fullmatch(lead_id) or re.fullmatch(r"[0-9]+(?:\.[0-9]+)?[eE][+-]?[0-9]+", lead_id):
+            lead_id = f"\x00{sheet_row}"
+        if client_id is None or (client_id and not (DECIMAL.fullmatch(client_id) and 0 < int(client_id) <= _MAX_CLIENT_ID)):
+            # An empty string is missing. None distinguishes unusable supplied identifiers.
+            row = (*row[:7], None, *row[8:])
         if "T" not in created and " " not in created:
             day = _day(created)
         else:
@@ -241,6 +252,7 @@ def lead_report(config, manifest_data, leads, sources, review_key, *, project, d
     campaign_residual = 0
     nonpaid_link_conflicts = 0
     without_project = 0
+    invalid_lead_ids = invalid_client_ids = 0
     review = []
     for lead_id, variants in leads.items():
         if all(alias == "" for alias, _, _, _ in variants):
@@ -259,6 +271,9 @@ def lead_report(config, manifest_data, leads, sources, review_key, *, project, d
                 gross_uncertain = True
             continue
         _, _, source_channel, row = relevant[0]
+        invalid_lead = lead_id.startswith("\x00")
+        invalid_lead_ids += invalid_lead
+        invalid_client_ids += row[7] is None
         stage = row[3]
         category = config["stages"].get(stage)
         if category is not None:
@@ -267,9 +282,13 @@ def lead_report(config, manifest_data, leads, sources, review_key, *, project, d
             unclassified["archived" if stage in config["archived_stages"] else "unknown"] += 1
         if category == config["test_category"]:
             continue
-        evidence = sources.evidence.get(lead_id, {})
+        evidence = {} if invalid_lead else sources.evidence.get(lead_id, {})
         channel, match, target = _match(source_channel, row, evidence)
-        if match != "matched" and not (channel == "non_advertising" and not evidence):
+        if invalid_lead:
+            review.append({"lead_ref": review_ref(review_key, lead_id), "reason": "invalid_lead_id"})
+        elif row[7] is None:
+            review.append({"lead_ref": review_ref(review_key, lead_id), "reason": "invalid_client_id"})
+        elif match != "matched" and not (channel == "non_advertising" and not evidence):
             review.append({"lead_ref": review_ref(review_key, lead_id), "reason": match})
         if source_channel == "non_advertising" and match == "ambiguous":
             nonpaid_link_conflicts += 1
@@ -286,7 +305,7 @@ def lead_report(config, manifest_data, leads, sources, review_key, *, project, d
                 _increment(ad_counts[account, campaign, ad], category, stage, config)
     spend_by_campaign = sources.spend
     complete_attribution = not (
-        stage_conflicts or campaign_residual or nonpaid_link_conflicts or channel_counts["unknown"]["gross_leads"]
+        stage_conflicts or invalid_lead_ids or campaign_residual or nonpaid_link_conflicts or channel_counts["unknown"]["gross_leads"]
     )
     aggregated = []
     for account, campaign in sorted(campaign_counts.keys() | spend_by_campaign.keys()):
@@ -340,7 +359,9 @@ def lead_report(config, manifest_data, leads, sources, review_key, *, project, d
         "review_total": len(review),
         "review_next_offset": review_end if review_end < len(review) else None,
         "coverage": {"conflicting_leads": stage_conflicts, "leads_without_project": without_project,
-                     "breakdowns_partial": bool(stage_conflicts), "ad_sources": sources.status,
+                     "invalid_lead_id_rows": invalid_lead_ids, "invalid_client_id_rows": invalid_client_ids,
+                     "deduplication_uncertain": bool(invalid_lead_ids),
+                     "breakdowns_partial": bool(stage_conflicts or invalid_lead_ids), "ad_sources": sources.status,
                      "campaign_spend_available": bool(spend_by_campaign)},
     }
 

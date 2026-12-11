@@ -158,7 +158,11 @@ async def _ads_catalog(scope, items, transport):
 
 def _utm_match(row, query):
     supplied = row[8:]
-    return all(supplied[:3]) and all(supplied[index] == query.get(key) for index, key in enumerate(_UTM[:3]))
+    return (
+        all(supplied[:3])
+        and all("{" not in value and "}" not in value for value in supplied)
+        and all(supplied[index] == query.get(key) for index, key in enumerate(_UTM[:3]))
+    )
 
 
 def _utm_targets(row, catalog):
@@ -298,7 +302,7 @@ async def collect_ad_sources(config, registry, leads, *, project, start, end, zo
     roistat_candidates = defaultdict(list)
     current = {}
     for lead_id, variants in leads.items():
-        if len(variants) == 1:
+        if len(variants) == 1 and not lead_id.startswith("\x00"):
             alias, day, _, row = next(iter(variants))
             if alias == project and start <= day <= end and config["stages"].get(row[3]) != config["test_category"]:
                 current[lead_id] = row

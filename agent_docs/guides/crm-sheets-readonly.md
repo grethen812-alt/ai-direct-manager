@@ -168,6 +168,8 @@ token непосредственно на стороне Google. OAuth scope о�
 [Области Sheets API](https://developers.google.com/workspace/sheets/api/scopes) ·
 [OAuth для локального приложения](https://developers.google.com/identity/protocols/oauth2/native-app)
 
+[Авторизация Google и проверка рабочего контура](crm-commissioning.md)
+
 ## Запуск и проверка
 
 ```bash

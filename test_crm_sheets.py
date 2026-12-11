@@ -17,12 +17,14 @@ from mcp.client.stdio import stdio_client
 from mcp.shared.memory import create_connected_server_and_client_session
 
 import crm_sheets
+import crm_preflight
+from crm_ad_sources import _utm_targets
 from crm_leads import CRMError, LEADS, review_ref, validate_config
 from phase1_routing import Counter, Registry, Scope
 from datetime import date
 
 ARGS = {"project": "demo", "date_from": "2026-12-01", "date_to": "2026-12-10"}
-CLIENT = "98765432109876543210"
+CLIENT = "12345678901234567890"
 PRIVATE_MARKER = "fixture-contact@example.test"
 REVIEW_KEY = "a" * 64
 UTM_FIRST = ("yandex", "cpc", "fixture-campaign", "fixture-ad", "fixture-term")
@@ -268,6 +270,50 @@ class CRMTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(parsed["coverage"]["ad_sources"]["direct_spend"], "incomplete")
             self.assertIsNone(parsed["attribution"]["campaigns"][0]["spend"])
 
+    async def test_invalid_lead_and_client_ids_keep_crm_counts(self):
+        fixture = Fixture()
+        fixture.rows[2][7] = "9.876543E+19"
+        fixture.rows.append(lead("", "QUAL-2", detail=""))
+        fixture.rows.append(lead(99, "OPEN", detail="", client="18446744073709551616"))
+        async with self.connect(fixture) as session:
+            result = await session.call_tool("crm_lead_quality_report", ARGS)
+        self.assertFalse(result.isError, result.content)
+        report = json.loads(result.content[0].text)
+        self.assertEqual(report["quality"]["gross_leads"], 9)
+        self.assertEqual(report["quality"]["qualified_leads"], 3)
+        self.assertEqual(report["coverage"]["invalid_client_id_rows"], 2)
+        self.assertEqual(report["coverage"]["invalid_lead_id_rows"], 2)
+        self.assertTrue(report["coverage"]["deduplication_uncertain"])
+        self.assertEqual(report["attribution"]["confirmed_methods"]["client_id"], 0)
+        self.assertNotIn("9.876543E+19", result.content[0].text)
+
+    async def test_read_only_preflight_builds_manifest_and_counts_distinct_cabinets(self):
+        fixture = Fixture()
+        transport = httpx.MockTransport(fixture.respond)
+        cfg = settings()
+        self.assertEqual(await crm_preflight.check_direct(
+            Registry({"one": cfg.registry.scopes["demo-cab"], "alias": cfg.registry.scopes["demo-cab"]}), 7,
+            transport=transport,
+        ), {"expected": 7, "configured": 1, "verified": 1, "passed": False})
+        from argparse import Namespace
+        result = await crm_preflight.check_sheets(cfg, Namespace(
+            snapshot_id="fixture-snapshot", exported_at="2026-12-11T01:00:00+03:00",
+            timezone="Europe/Moscow", rows=len(fixture.rows),
+            date_from=ARGS["date_from"], date_to=ARGS["date_to"],
+        ), transport=transport)
+        self.assertEqual(result["rows"], len(fixture.rows))
+        self.assertEqual(result["diagnostic"]["exact_duplicate_rows"], 2)
+        self.assertEqual(result["diagnostic"]["no_project_variants"], 1)
+        self.assertEqual(dict(result["manifest"])["state"], "published")
+
+    def test_literal_unexpanded_macro_is_not_attribution_evidence(self):
+        row = lead("lead-1", utm=("yandex", "cpc", "{campaign_name}", "fixture-ad", ""))
+        catalog = [(("demo-cab", "101", "201"), {
+            "utm_source": "yandex", "utm_medium": "cpc",
+            "utm_campaign": "{campaign_name}", "utm_content": "fixture-ad",
+        })]
+        self.assertEqual(list(_utm_targets(row, catalog)), [])
+
     async def test_visit_after_creation_is_not_attributed(self):
         fixture = Fixture()
         fixture.visit_after_lead = True
@@ -312,7 +358,6 @@ class CRMTest(unittest.IsolatedAsyncioTestCase):
             lambda item: setattr(item, "wrong_file", True),
             lambda item: setattr(item, "token_scope", "https://www.googleapis.com/auth/spreadsheets"),
             lambda item: setattr(item, "extra_row", True),
-            lambda item: item.rows[2].__setitem__(7, 98765432109876540000),
             lambda item: item.rows[1].__setitem__(4, "=FORMULA()"),
         ):
             fixture = Fixture()
