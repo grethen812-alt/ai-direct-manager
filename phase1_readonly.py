@@ -17,6 +17,7 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import CallToolResult, TextContent, Tool, ToolAnnotations
 
+from phase1_metrika import ATTRIBUTIONS, report_query
 from phase1_reports import (
     DEADLINE_SECONDS,
     DIRECT_PAGE,
@@ -43,7 +44,7 @@ from server import (
     _handle_keywords_get,
 )
 from tools_direct_extra import request_with_retry
-from tools_metrika import METRIKA_TOOLS, _report_params, register_metrika_handlers
+from tools_metrika import METRIKA_TOOLS, register_metrika_handlers
 
 _DIRECT = "https://api.direct.yandex.com/json"
 _METRIKA = "https://api-metrika.yandex.net"
@@ -59,7 +60,7 @@ _METRIKA_GET = {
     "yd_metrika_report": "/stat/v1/data",
 }
 _ALLOWED_TOOLS = {*_DIRECT_GET, "yd_report", *_METRIKA_GET}
-_METRIKA_REPORT_PARAMS = {"id", "metrics", "dimensions", "date1", "date2", "filters", "sort", "limit"}
+_METRIKA_REPORT_PARAMS = {"id", "metrics", "dimensions", "date1", "date2", "filters", "sort", "limit", "offset", "attribution", "accuracy", "include_undefined"}
 _REPORT_PARAMS = {
     "SelectionCriteria", "FieldNames", "ReportName", "ReportType",
     "DateRangeType", "Format", "IncludeVAT", "IncludeDiscount", "Page",
@@ -164,7 +165,7 @@ def _guard_http(
                     or not params.keys() <= _METRIKA_REPORT_PARAMS
                     or len(limit) != 1
                     or not re.fullmatch(r"[1-9][0-9]{0,3}", limit[0])
-                    or not 2 <= int(limit[0]) <= MAX_ROWS + 1
+                    or not 1 <= int(limit[0]) <= MAX_ROWS
                 ):
                     raise RequestDenied
             return
@@ -271,9 +272,9 @@ async def _direct_report(account, headers, transport, args, campaign_ids):
         return await read_direct_report(client, url, headers, args, campaign_ids=campaign_ids)
 
 
-async def _metrika_report(counter_id, headers, transport, args, *, scoped):
+async def _metrika_report(counter_id, headers, transport, args):
     url = _METRIKA + _METRIKA_GET["yd_metrika_report"]
-    query = httpx.QueryParams(_report_params({**args, "limit": args["limit"] + 1})) if scoped else None
+    query = httpx.QueryParams(report_query(args))
     async with _http_client(
         url, headers, operation="metrika", transport=transport, counter_id=counter_id, metrika_query=query,
     ) as client:
@@ -293,7 +294,7 @@ async def _counter_metadata(client, url, headers, name, counter):
             not isinstance(goal, dict) or type(goal.get("id")) is not int for goal in goals
         ):
             raise UpstreamError
-        projected = {"goals": [{"id": goal["id"]} for goal in goals if goal["id"] in counter.goals]}
+        projected = {"goals": [{"id": goal["id"]} for goal in goals if counter.goals is None or goal["id"] in counter.goals]}
     return [TextContent(type="text", text=json.dumps(projected))]
 
 
@@ -316,6 +317,14 @@ def create_server(settings, *, transport=None):
         if tool.name not in _ALLOWED_TOOLS:
             continue
         schema = {**tool.inputSchema, "additionalProperties": False}
+        if tool.name == "yd_metrika_report":
+            schema["properties"] = {
+                **schema["properties"],
+                "offset": {"type": "integer", "minimum": 1, "description": "First row (one-based)."},
+                "attribution": {"type": "string", "enum": list(ATTRIBUTIONS), "description": "Model for <attribution> fields."},
+                "accuracy": {"type": "string", "description": "Native Metrika sampling accuracy."},
+                "include_undefined": {"type": "boolean", "description": "Include rows with undefined dimensions."},
+            }
         if registry is not None:
             properties = {
                 **schema["properties"],
@@ -326,6 +335,16 @@ def create_server(settings, *, transport=None):
             if tool.name == "yd_metrika_report":
                 properties.pop("filters")
                 properties["campaign_ids"] = {"type": "array", "items": {"type": "integer"}, "minItems": 1}
+                properties["segments"] = {
+                    "type": "array", "description": "Additional Metrika dimension equality filters (AND).",
+                    "items": {
+                        "type": "object", "required": ["field", "value"], "additionalProperties": False,
+                        "properties": {
+                            "field": {"type": "string"},
+                            "value": {"type": ["integer", "string"], "maxLength": 512},
+                        },
+                    },
+                }
             if tool.name in _DIRECT_GET:
                 for parameter in ("group_ids", "ad_group_ids", "ad_ids", "keyword_ids"):
                     properties.pop(parameter, None)
@@ -385,7 +404,7 @@ def create_server(settings, *, transport=None):
                 token = counter.token if counter is not None else settings.metrika_token
                 headers = {"Authorization": f"OAuth {token}"}
                 if is_report:
-                    report = _metrika_report(counter_id, headers, transport, args, scoped=scope is not None)
+                    report = _metrika_report(counter_id, headers, transport, args)
                     result = await asyncio.wait_for(report, timeout=DEADLINE_SECONDS)
                     return [TextContent(type="text", text=result)]
 

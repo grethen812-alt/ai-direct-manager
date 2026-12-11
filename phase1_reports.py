@@ -8,7 +8,7 @@ import re
 from datetime import date, datetime, timedelta, timezone
 
 from server import _report_body
-from tools_metrika import _report_params
+from phase1_metrika import FIELD, public_dimension, report_query
 
 DEADLINE_SECONDS = 90
 MAX_RETRY_SECONDS = 5
@@ -52,11 +52,25 @@ def report_arguments(args, *, direct):
             raise ReportError(f"Лимит строк Метрики должен быть от 1 до {MAX_ROWS}.")
         metrics = args["metrics"]
         dimensions = args.get("dimensions", [])
-        if not metrics or any(not field.strip() or "," in field for field in metrics + dimensions):
-            raise ReportError("Передайте каждую метрику и группировку отдельным элементом списка.")
-        args = {**args, "date1": start.isoformat(), "date2": end.isoformat(), "limit": limit}
-    if start > end or (end - start).days >= MAX_DAYS:
-        raise ReportError(f"Укажите период до {MAX_DAYS} календарного дня включительно с датой начала не позже даты окончания.")
+        fields = metrics + dimensions
+        if not metrics or any(not FIELD.fullmatch(field) for field in fields):
+            raise ReportError("Передайте каждую метрику и группировку Метрики отдельным именем поля.")
+        sort = args.get("sort", [])
+        if any(field.removeprefix("-") not in fields for field in sort):
+            raise ReportError("Для сортировки укажите поле из метрик или группировок отчёта.")
+        # Keep the order across pages, including when metrics have equal values.
+        sort = sort + [field for field in dimensions if field not in {item.removeprefix("-") for item in sort}]
+        offset = args.get("offset", 1)
+        if type(offset) is not int or offset < 1:
+            raise ReportError("Укажите положительный целочисленный offset.")
+        args = {
+            **args, "date1": start.isoformat(), "date2": end.isoformat(),
+            "limit": limit, "offset": offset, "sort": sort,
+        }
+    if start > end:
+        raise ReportError("Дата начала не может быть позже даты окончания.")
+    if direct and (end - start).days >= MAX_DAYS:
+        raise ReportError(f"Укажите период до {MAX_DAYS} календарного дня включительно.")
     return args
 
 
@@ -125,44 +139,51 @@ def _metrika_json(text, args):
         data = json.loads(text, object_pairs_hook=_unique_json_keys, parse_constant=_invalid_json_constant)
         if not isinstance(data, dict) or not isinstance(data.get("data"), list):
             raise ReportError(_FORMAT_ERROR)
-        sensitive = data.get("contains_sensitive_data")
-        if sensitive is True:
-            raise ReportError("Отчёт Метрики заблокирован: contains_sensitive_data=true.")
-        if sensitive is not False:
-            raise ReportError("Отчёт Метрики заблокирован: отсутствует корректный флаг contains_sensitive_data.")
+        for flag in ("contains_sensitive_data", "total_rows_rounded"):
+            if flag in data and type(data[flag]) is not bool:
+                raise ReportError(_FORMAT_ERROR)
+
         total = data.get("total_rows")
         rows = data["data"]
-        if type(total) is not int or total < 0 or type(data.get("sampled")) is not bool:
+        limit, offset = args["limit"], args["offset"]
+        if type(total) is not int or total < 0 or type(data.get("sampled")) is not bool or len(rows) > limit:
             raise ReportError(_FORMAT_ERROR)
-        if total > args["limit"] or len(rows) > args["limit"]:
-            raise _rows_error(args["limit"])
         rounded = data.get("total_rows_rounded", False)
-        if type(rounded) is not bool:
-            raise ReportError(_FORMAT_ERROR)
-        if rounded or total > len(rows):
-            raise ReportError("API Метрики вернул неполный отчёт или округлённое число строк. Сузьте период или добавьте фильтр.")
-        if total < len(rows):
-            raise ReportError(_FORMAT_ERROR)
+        if not rounded and len(rows) != min(max(total - offset + 1, 0), limit):
+            raise ReportError("API Метрики вернул неполную страницу или число строк изменилось. Повторите выборку.")
 
-        metrics_count = len(args["metrics"])
-        dimensions_count = len(args.get("dimensions", []))
+        dimensions = args.get("dimensions", [])
+        projected = []
         for row in rows:
-            if not isinstance(row, dict) or not isinstance(row.get("metrics"), list):
+            if not isinstance(row, dict):
                 raise ReportError(_FORMAT_ERROR)
-            values = row["metrics"]
-            dimensions = row.get("dimensions", [])
+            values, labels = row.get("metrics"), row.get("dimensions", [])
             if (
-                len(values) != metrics_count
+                not isinstance(values, list) or len(values) != len(args["metrics"])
                 or any(type(value) not in (int, float) for value in values)
-                or not isinstance(dimensions, list)
-                or len(dimensions) != dimensions_count
-                or any(not isinstance(dimension, dict) for dimension in dimensions)
+                or not isinstance(labels, list) or len(labels) != len(dimensions)
+                or any(not isinstance(label, dict) for label in labels)
             ):
                 raise ReportError(_FORMAT_ERROR)
-        result = json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(", ", ": "))
-        if len(result.encode("utf-8")) > MAX_BYTES:
+            clean = {"metrics": values}
+            if dimensions:
+                clean["dimensions"] = [public_dimension(field, label) for field, label in zip(dimensions, labels)]
+            projected.append(clean)
+
+        result = {key: data[key] for key in ("sampled", "total_rows", "contains_sensitive_data", "total_rows_rounded") if key in data}
+        for key in ("sample_share", "sample_size", "sample_space", "data_lag"):
+            if type(data.get(key)) in (int, float):
+                result[key] = data[key]
+        for key in ("totals", "min", "max"):
+            if isinstance(data.get(key), list) and all(type(value) in (int, float) or value is None for value in data[key]):
+                result[key] = data[key]
+        result["data"] = projected
+        has_more = len(rows) == limit if rounded else offset + len(rows) - 1 < total
+        result["pagination"] = {"offset": offset, "limit": limit, "next_offset": offset + len(rows) if has_more else None}
+        serialized = json.dumps(result, ensure_ascii=False, allow_nan=False, separators=(", ", ": "))
+        if len(serialized.encode("utf-8")) > MAX_BYTES:
             raise ReportError(_SIZE_ERROR)
-        return result
+        return serialized
     except ReportError:
         raise
     except (ValueError, RecursionError):
@@ -193,7 +214,7 @@ async def read_direct_report(client, url, headers, args, *, campaign_ids=None):
 
 
 async def read_metrika_report(client, url, headers, args):
-    params = _report_params({**args, "limit": args["limit"] + 1})
+    params = report_query(args)
     async with client.stream(
         "GET", url, headers={**headers, "Accept-Encoding": "identity"}, params=params, timeout=30,
     ) as response:

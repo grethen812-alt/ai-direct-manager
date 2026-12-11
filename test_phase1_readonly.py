@@ -149,7 +149,7 @@ class ProfileTest(unittest.IsolatedAsyncioTestCase):
                 ("yd_campaigns_get", {"ids": [999]}),
                 ("yd_report", {**REPORT, "field_names": ["FixtureHttpError"]}),
                 ("yd_report", {**REPORT, "field_names": ["FixtureRedirect"]}),
-                ("yd_metrika_report", {**METRIKA_REPORT, "metrics": ["fixture:error"]}),
+                ("yd_metrika_report", {**METRIKA_REPORT, "metrics": ["ym:s:fixtureError"]}),
             ]:
                 result = await session.call_tool(name, args)
                 self.assertTrue(result.isError)

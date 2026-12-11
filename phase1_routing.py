@@ -12,6 +12,8 @@ from urllib.parse import urlsplit
 
 from jsonschema import Draft202012Validator
 
+from phase1_metrika import scoped_fields_allowed, segment_conditions
+
 REGISTRY_ENV = "YD_PHASE1_REGISTRY_FILE"
 PROFILE_ENV = "YD_PHASE1_PROFILE"
 
@@ -85,24 +87,16 @@ _SCHEMA = Draft202012Validator(_object({
     }),
     "scopes": _map(_object({
         "account": _ALIAS, "campaign_ids": _list(_ID), "valid_from": _DAY,
-        "counters": _map(_list(_ID, 0), 0),
+        "counters": _map({"oneOf": [_list(_ID, 0), {"const": "all"}]}, 0),
     }, landing=_ALIAS, valid_to=_DAY)),
     "profiles": _map(_list(_ALIAS)),
 }))
-
-# Restrict the shared counter to aggregate visit metrics and explicit scoped goals.
-_METRICS = frozenset({"ym:s:visits", "ym:s:users", "ym:s:pageviews", "ym:s:bounceRate"})
-_DIMENSIONS = frozenset({"ym:s:date", "ym:s:lastDirectClickOrder"})
-_PAGE_DIMENSIONS = frozenset({"ym:s:startURLDomain", "ym:s:startURLPath"})
-_URL_DIMENSIONS = frozenset({"ym:s:startURL"})
-_GOAL_METRIC = re.compile(r"ym:s:goal([1-9][0-9]{0,18})(?:reaches|visits|conversionRate)")
-
 
 @dataclass(frozen=True)
 class Counter:
     id: int
     token: str = field(repr=False)
-    goals: frozenset
+    goals: frozenset | None
 
 
 @dataclass(frozen=True)
@@ -142,27 +136,28 @@ class Scope:
 
     def scope_metrika(self, args, counter):
         ids = args.get("campaign_ids", self.campaign_ids)
-        dimensions = _DIMENSIONS | (_PAGE_DIMENSIONS if self.entry_pages else _URL_DIMENSIONS)
+        fields = args["metrics"] + args.get("dimensions", [])
         if (
             not ids or any(type(value) is not int or value not in self.campaign_ids for value in ids)
-            or any(dimension not in dimensions for dimension in args.get("dimensions", []))
+            or not scoped_fields_allowed(fields, counter.goals)
         ):
             raise RequestDenied
-        for metric in args["metrics"]:
-            if metric in _METRICS:
-                continue
-            goal = _GOAL_METRIC.fullmatch(metric)
-            if goal is None or int(goal[1]) not in counter.goals:
-                raise RequestDenied
-        fields = set(args["metrics"]) | set(args.get("dimensions", []))
-        if any(field.removeprefix("-") not in fields for field in args.get("sort", [])):
+        alternate_attribution = args.get("attribution", "last") != "last"
+        ids = tuple(dict.fromkeys(ids))
+        try:
+            extra = segment_conditions(args.get("segments", []), counter.goals)
+        except ValueError:
+            raise RequestDenied from None
+        filters = _visit_filter(ids, self.entry_urls, self.entry_pages, alternate_attribution=alternate_attribution)
+        if extra:
+            filters += " AND (" + " AND ".join(extra) + ")"
+        conditions = len(ids) + (len(ids) if alternate_attribution else 0) + len(self.entry_urls) + 2 * len(self.entry_pages)
+        if conditions + len(extra) > _MAX_FILTER_CONDITIONS or len(filters) > _MAX_FILTER_LENGTH:
             raise RequestDenied
-
-        filters = _visit_filter(dict.fromkeys(ids), self.entry_urls, self.entry_pages)
         return {**args, "filters": filters}
 
 
-def _visit_filter(campaigns, urls, pages):
+def _visit_filter(campaigns, urls, pages, *, alternate_attribution=False):
     # Keep each domain paired with its path before intersecting with the campaigns.
     orders = [f"ym:s:lastDirectClickOrder=={campaign}" for campaign in campaigns]
     entries = [f"ym:s:startURL=='{url}'" for url in urls]
@@ -170,7 +165,10 @@ def _visit_filter(campaigns, urls, pages):
         f"(ym:s:startURLDomain=='{domain}' AND ym:s:startURLPath=='{path}')"
         for domain, path in pages
     )
-    return "(" + " OR ".join(orders) + ") AND (" + " OR ".join(entries) + ")"
+    predicates = [orders, entries]
+    if alternate_attribution:
+        predicates.append([f"ym:s:<attribution>DirectClickOrder=={campaign}" for campaign in campaigns])
+    return " AND ".join("(" + " OR ".join(predicates_for_field) + ")" for predicates_for_field in predicates)
 
 
 def _entry_pages(landing):
@@ -300,7 +298,10 @@ def _load_scopes(data, profile, env):
         landing = landings.get(landing_key, {})
         direct_token = _token(env, account["token_env"])
         scoped_counters = {
-            counters[key]["id"]: Counter(counters[key]["id"], _token(env, counters[key]["token_env"]), frozenset(goals))
+            counters[key]["id"]: Counter(
+                counters[key]["id"], _token(env, counters[key]["token_env"]),
+                None if goals == "all" else frozenset(goals),
+            )
             for key, goals in binding["counters"].items()
         }
         ids = tuple(binding["campaign_ids"])

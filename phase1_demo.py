@@ -74,7 +74,7 @@ class FixtureAPI(httpx.MockTransport):
             return httpx.Response(200, json={"goals": [{"id": 303, "name": "Синтетическая цель"}]})
         if path == "/stat/v1/data":
             assert request.url.params.get_list("id") == ["202"]
-            if request.url.params["metrics"] == "fixture:error":
+            if request.url.params["metrics"] == "ym:s:fixtureError":
                 return httpx.Response(403, text=FIXTURE_SECRET)
             metrics = request.url.params["metrics"].split(",")
             dimensions = request.url.params.get("dimensions", "")

@@ -152,6 +152,8 @@ class FixtureAPI(httpx.MockTransport):
             values = {
                 "ym:s:startURLDomain": parsed.hostname, "ym:s:startURLPath": parsed.path,
                 "ym:s:startURL": url, "ym:s:lastDirectClickOrder": order, "ym:s:date": START,
+                "ym:s:regionCity": "Казань", "ym:s:gender": "female", "ym:s:clientID": "12345678901234567890",
+                "ym:s:<attribution>TrafficSource": "ad",
             }
             key = tuple(values[dimension] for dimension in dimensions)
             groups[key] = groups.get(key, 0) + count
@@ -276,7 +278,12 @@ class RouteStdioTest(RegistryFixture, unittest.IsolatedAsyncioTestCase):
                 ("yd_metrika_report", {**own, **VISITS, "date1": "2019-12-31", "date2": "2020-01-01"}),
                 ("yd_metrika_report", {**own, **VISITS, "metrics": ["ym:s:goal302reaches"]}),
                 ("yd_metrika_report", {**own, **VISITS, "metrics": ["ym:s:favoriteGoalsReaches"]}),
-                ("yd_metrika_report", {**own, **VISITS, "dimensions": ["ym:s:clientID"]}),
+                ("yd_metrika_report", {**own, **VISITS, "dimensions": ["ym:pv:URL"]}),
+                ("yd_metrika_report", {**own, **VISITS, "dimensions": ["ym:s:crossDeviceFirstDirectClickOrder"]}),
+                ("yd_metrika_report", {**own, **VISITS, "dimensions": ["ym:s:goal302IsReached"]}),
+                ("yd_metrika_report", {**own, **VISITS, "segments": [{"field": "ym:s:paramsLevel1", "value": "fixture"}]}),
+                ("yd_metrika_report", {**own, **VISITS, "segments": [{"field": "ym:s:regionCity", "value": "person@example.test"}]}),
+                ("yd_metrika_report", {**own, **VISITS, "segments": [{"field": "ym:s:gender OR 1", "value": "fixture"}]}),
                 ("yd_metrika_report", {**own, **VISITS, "sort": ["ym:s:goal302reaches"]}),
                 ("yd_metrika_report", {**own, **VISITS, "limit": 1001}),
             ]:
@@ -341,7 +348,7 @@ class RouteStdioTest(RegistryFixture, unittest.IsolatedAsyncioTestCase):
                 {"product": "product-2"},
                 {"domain": "foreign.test"},
                 {"path": "/page-2"},
-                {"dimensions": ["ym:s:startURL"]},
+                {"dimensions": ["ym:pv:URL"]},
             ):
                 with self.subTest(changed=changed):
                     result = await session.call_tool("yd_metrika_report", {**args, **changed})
@@ -373,17 +380,40 @@ class RouteStdioTest(RegistryFixture, unittest.IsolatedAsyncioTestCase):
             self.assertEqual(get["path"], "/json/v501/campaigns")
             self.assertEqual(get["params"]["SelectionCriteria"], {"Ids": [1001], "Types": ["UNIFIED_CAMPAIGN"]})
 
-    async def test_flagged_metrika_aggregate_is_blocked_over_stdio(self):
+    async def test_flagged_metrika_and_additional_fields_preserve_scope(self):
         self.data["landings"]["page-1"] = {
             "product": "product-1", "entry_pages": [{"domain": "example.test", "path": "/page-1"}],
         }
         async with self.connect(FIXTURE_FAILURE="sensitive-metrika") as session:
-            result = await session.call_tool("yd_metrika_report", {**VISITS, "scope": "cab-1"})
-            self.assertTrue(result.isError)
-            self.assertEqual(len(result.content), 1)
-            self.assertEqual(result.content[0].text, "Отчёт Метрики заблокирован: contains_sensitive_data=true.")
-            self.assertEqual([request["path"] for request in self.requests()], ["/stat/v1/data"])
-            self.assertIn("ym:s:startURLDomain=='example.test'", self.requests()[0]["query"]["filters"])
+            result = await self.check_read(session, "yd_metrika_report", {
+                **VISITS, "scope": "cab-1", "attribution": "cross_device_last_significant",
+                "dimensions": ["ym:s:regionCity", "ym:s:gender", "ym:s:clientID", "ym:s:<attribution>TrafficSource"],
+                "segments": [{"field": "ym:s:regionCity", "value": "Казань"}],
+            })
+            report = json.loads(result)
+            self.assertIs(report["contains_sensitive_data"], True)
+            self.assertEqual(report["data"], [{
+                "metrics": [18],
+                "dimensions": [{"name": "Казань"}, {"name": "female"}, {"name": "12345678901234567890"}, {"name": "ad"}],
+            }])
+            [request] = self.requests()
+            self.assertEqual(request["path"], "/stat/v1/data")
+            self.assertEqual(request["query"]["attribution"], "cross_device_last_significant")
+            self.assertEqual(
+                request["query"]["filters"],
+                "(ym:s:lastDirectClickOrder==1001) AND "
+                "((ym:s:startURLDomain=='example.test' AND ym:s:startURLPath=='/page-1')) AND "
+                "(ym:s:<attribution>DirectClickOrder==1001) AND (ym:s:regionCity=='Казань')",
+            )
+
+    async def test_owner_can_grant_all_counter_goals(self):
+        self.data["scopes"]["cab-1"]["counters"]["shared"] = "all"
+        async with self.connect(**{PROFILE_ENV: "restricted"}) as session:
+            goals = await self.check_read(session, "yd_metrika_goals_get", {**COUNTER, "scope": "cab-1"})
+            self.assertEqual(json.loads(goals), {"goals": [{"id": 301}, {"id": 302}, {"id": 399}]})
+            await self.check_read(session, "yd_metrika_report", {
+                **VISITS, "scope": "cab-1", "metrics": ["ym:s:goal302reaches"],
+            })
 
     async def test_invalid_scoped_payloads_never_reach_mock_transport(self):
         def fail(_):

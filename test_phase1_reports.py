@@ -70,7 +70,9 @@ class ReportTest(unittest.IsolatedAsyncioTestCase):
                 ("yd_report", {**REPORT, "date_to": "2026-12-02"}),
                 ("yd_report", {**REPORT, "date_to": "2026-10-01"}),
                 ("yd_report", {**REPORT, "field_names": []}),
-                ("yd_metrika_report", {**METRIKA_REPORT, "date1": "2026-01-01", "date2": "2026-02-01"}),
+                ("yd_metrika_report", {**METRIKA_REPORT, "date1": "2026-02-01", "date2": "2026-01-01"}),
+                ("yd_metrika_report", {**METRIKA_REPORT, "offset": 0}),
+                ("yd_metrika_report", {**METRIKA_REPORT, "offset": 1.0}),
                 ("yd_metrika_report", {**METRIKA_REPORT, "limit": 0}),
                 ("yd_metrika_report", {**METRIKA_REPORT, "limit": 1001}),
                 ("yd_metrika_report", {**METRIKA_REPORT, "limit": 1.0}),
@@ -101,55 +103,103 @@ class ReportTest(unittest.IsolatedAsyncioTestCase):
                         self.assertTrue(result.isError)
                         self.assertIn("1000 строк", result.content[0].text)
 
-    async def test_metrika_discloses_incomplete_results(self):
+    async def test_metrika_continues_pages_over_a_long_period(self):
+        rows = [12, 8, 3, 1, 0]
+
+        async def respond(request):
+            self.assertEqual(request.url.params["limit"], "2")
+            self.assertEqual(request.url.params["date1"], "2026-07-01")
+            self.assertEqual(request.url.params["date2"], "2026-12-01")
+            self.assertEqual(request.url.params["sort"], "-ym:s:visits,ym:s:date")
+            first = int(request.url.params["offset"]) - 1
+            page = [
+                {"metrics": [visits], "dimensions": [{"name": f"2026-11-0{pos + 1}"}]}
+                for pos, visits in enumerate(rows[first:first + 2], start=first)
+            ]
+            return httpx.Response(200, json=metrika_data(
+                data=page, total_rows=len(rows), contains_sensitive_data=True, totals=[sum(rows)],
+            ))
+
+        collected = []
+        offsets = []
+        offset = 1
+        async with self.connect(respond) as session:
+            while offset is not None:
+                offsets.append(offset)
+                result = await session.call_tool("yd_metrika_report", {
+                    **METRIKA_REPORT, "date1": "2026-07-01", "date2": "2026-12-01",
+                    "limit": 2, "offset": offset, "dimensions": ["ym:s:date"], "sort": ["-ym:s:visits"],
+                })
+                self.assertFalse(result.isError, result.content)
+                report = json.loads(result.content[0].text)
+                self.assertIs(report["contains_sensitive_data"], True)
+                self.assertEqual(report["totals"], [24])
+                collected.extend(row["metrics"][0] for row in report["data"])
+                offset = report["pagination"]["next_offset"]
+        self.assertEqual(offsets, [1, 3, 5])
+        self.assertEqual(collected, rows)
+
+    async def test_metrika_validates_report_shape_and_preserves_known_flags(self):
         for payload, expected in [
             (metrika_data(), None),
             (metrika_data(0), None),
-            (metrika_data(2), "лимит 1 строк"),
-            (metrika_data(total_rows=9), "лимит 1 строк"),
-            (metrika_data(0, total_rows=1), "неполный"),
-            (metrika_data(total_rows_rounded=True), "округлённое"),
-            (metrika_data(total_rows=0), "неожиданном формате"),
+            (metrika_data(0, total_rows=1), "неполную страницу"),
+            (metrika_data(total_rows_rounded=True), None),
+            (metrika_data(total_rows=0), "неполную страницу"),
+            (metrika_data(contains_sensitive_data=None), "неожиданном формате"),
+            (metrika_data(contains_sensitive_data="false"), "неожиданном формате"),
+            (metrika_data(contains_sensitive_data=0), "неожиданном формате"),
         ]:
-            async def respond(request):
-                self.assertEqual(request.url.params.get_list("limit"), ["2"])
-                self.assertEqual(request.url.params["date1"], "2026-11-02")
-                self.assertEqual(request.url.params["date2"], "2026-12-01")
+            async def respond(_):
                 return httpx.Response(200, json=payload)
 
             with self.subTest(payload=payload):
                 async with self.connect(respond) as session:
-                    result = await session.call_tool("yd_metrika_report", {
-                        **METRIKA_REPORT, "date2": "2026-12-01", "limit": 1,
-                    })
-                    self.assertEqual(result.isError, expected is not None)
-                    if expected:
-                        self.assertIn(expected, result.content[0].text)
-                        self.assertNotIn('"data"', result.content[0].text)
-                    else:
-                        self.assertEqual(json.loads(result.content[0].text), payload)
-
-    async def test_sensitive_or_unknown_metrika_flag_blocks_entire_response(self):
-        flag = "contains_sensitive_data"
-        for override in ({flag: True}, {flag: None}, {flag: "false"}, {flag: 0}, {}):
-            payload = metrika_data(totals=[9], query={"filters": "fixture-private-query"})
-            payload.pop(flag)
-            payload.update(override)
-
-            async def respond(_):
-                return httpx.Response(200, json=payload)
-
-            with self.subTest(override=override):
-                async with self.connect(respond) as session:
                     result = await session.call_tool("yd_metrika_report", METRIKA_REPORT)
-                self.assertTrue(result.isError)
-                self.assertEqual(len(result.content), 1)
-                expected = (
-                    "Отчёт Метрики заблокирован: contains_sensitive_data=true." if override.get(flag) is True
-                    else "Отчёт Метрики заблокирован: отсутствует корректный флаг contains_sensitive_data."
-                )
-                self.assertEqual(result.content[0].text, expected)
-                self.assertEqual(len(self.requests), 1)
+                self.assertEqual(result.isError, expected is not None, result.content)
+                if expected:
+                    self.assertIn(expected, result.content[0].text)
+                else:
+                    report = json.loads(result.content[0].text)
+                    self.assertEqual(report.pop("pagination"), {"offset": 1, "limit": 100, "next_offset": None})
+                    self.assertEqual(report, payload)
+
+    async def test_metrika_hides_user_parameters_and_urls_but_preserves_client_id(self):
+        raw_id = 12345678901234567890
+        async def respond(_):
+            payload = metrika_data(
+                data=[{"metrics": [9], "dimensions": [
+                    {"name": "Иван Примеров", "id": "person@example.test"},
+                    {"id": "contact_token_opaque", "name": "+7 900 000 00 01"},
+                    {"name": "https://example.test/a?token=opaque#extra"},
+                    {"id": raw_id, "name": str(raw_id)},
+                    {"name": "Казань"},
+                ], "other": "opaque"}],
+                query={"filters": "person@example.test"},
+                contains_sensitive_data=True,
+            )
+            return httpx.Response(200, json=payload)
+
+        async with self.connect(respond) as session:
+            result = await session.call_tool("yd_metrika_report", {
+                **METRIKA_REPORT,
+                "dimensions": [
+                    "ym:s:userParamsLevel1", "ym:s:paramsLevel2", "ym:s:startURL",
+                    "ym:s:clientID", "ym:s:regionCity",
+                ],
+            })
+        self.assertFalse(result.isError, result.content)
+        report = json.loads(result.content[0].text)
+        self.assertIs(report["contains_sensitive_data"], True)
+        self.assertEqual(report["data"], [{
+            "metrics": [9], "dimensions": [
+                {"redacted": True}, {"redacted": True}, {"name": "https://example.test/a"},
+                {"id": str(raw_id), "name": str(raw_id)}, {"name": "Казань"},
+            ],
+        }])
+        self.assertNotIn("query", report)
+        self.assertNotIn("opaque", result.content[0].text)
+        self.assertNotIn("Примеров", result.content[0].text)
 
     async def test_malformed_reports_do_not_echo_payload(self):
         for name, args, factory in [
@@ -213,7 +263,10 @@ class ReportTest(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(result.isError)
             self.assertEqual(result.content[0].text.encode(), body)
 
-        payload = metrika_data(extra=[1] * 45_000)
+        payload = metrika_data(
+            data=[{"metrics": [9], "dimensions": [{"name": "a" * 170}]}] * 610,
+            total_rows=610,
+        )
         compact = json.dumps(payload, separators=(",", ":")).encode()
         self.assertLess(len(compact), reports.MAX_BYTES)
 
@@ -221,7 +274,9 @@ class ReportTest(unittest.IsolatedAsyncioTestCase):
             return httpx.Response(200, headers={"Content-Type": "application/json"}, content=compact)
 
         async with self.connect(compact_response) as session:
-            result = await session.call_tool("yd_metrika_report", METRIKA_REPORT)
+            result = await session.call_tool("yd_metrika_report", {
+                **METRIKA_REPORT, "dimensions": ["ym:s:regionCity"], "limit": 610,
+            })
             self.assertTrue(result.isError)
             self.assertIn("128 КиБ", result.content[0].text)
 

@@ -18,6 +18,7 @@
 
 - `phase1_readonly.py` — отдельная точка входа для восьми операций чтения, привязка кабинета
   и счётчика и проверка запроса непосредственно перед HTTP-транспортом.
+  [Принципы доступа Performance Auditor к Метрике](architecture/phase1-metrika-access.md).
 - `server.py` — конфиг из env (`_env_bool`, карта токенов `YD_DIRECT_TOKENS`), защитная обвязка
   (read-only, confirm, `YD_ALLOWED_LOGINS`, `client_login` через `contextvars`, retry/backoff,
   учёт очков `Units`), инструменты Директа и Wordstat, регистрация модулей, точка входа `main_sync`.
