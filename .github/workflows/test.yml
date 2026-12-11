@@ -31,7 +31,7 @@ jobs:
       - name: Run offline safety tests
         run: |
           python test_safety.py
-          python -m unittest -v test_phase1_readonly test_phase1_reports test_phase1_routing
+          python -m unittest -v test_phase1_readonly test_phase1_reports test_phase1_routing test_crm_sheets
 
       - name: Check installed entry points
         run: |
@@ -40,6 +40,6 @@ jobs:
           from importlib.metadata import distribution
 
           entries = {entry.name: entry for entry in distribution("yandex-ads-mcp").entry_points}
-          for name in ("yandex-ads-mcp", "yandex-ads-mcp-phase1", "yandex-ads-mcp-phase1-demo"):
+          for name in ("yandex-ads-mcp", "yandex-ads-mcp-phase1", "yandex-ads-mcp-phase1-demo", "yandex-ads-mcp-crm"):
               assert callable(entries[name].load())
           PY

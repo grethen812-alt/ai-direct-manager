@@ -1,0 +1,235 @@
+"""Separate read-only MCP for one prepared private Google Sheets export."""
+
+import asyncio
+import json
+import logging
+import os
+import re
+import ssl
+import stat
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import certifi
+import httpx
+from jsonschema import Draft202012Validator
+from mcp.server import Server
+from mcp.server.stdio import stdio_server
+from mcp.types import CallToolResult, TextContent, Tool, ToolAnnotations
+
+from crm_leads import CRMError, LEADS, LINKS, MANIFEST, _day, check_header, lead_report, parse_manifest, validate_config
+
+_CONFIG_ENV = "YD_CRM_CONFIG_FILE"
+_OAUTH_URL = "https://oauth2.googleapis.com/token"
+_SHEETS_URL = "https://sheets.googleapis.com/v4/spreadsheets"
+_READONLY_SCOPE = "https://www.googleapis.com/auth/spreadsheets.readonly"
+_MAX_HTTP_BYTES = 2 * 1024 * 1024
+_MAX_OUTPUT_BYTES = 128 * 1024
+_PAGE_ROWS = 1000
+_DEADLINE = 90
+_TOOL = Tool(
+    name="crm_lead_quality_report",
+    description="Read lead quality, channel and confirmed ad attribution from the configured CRM snapshot.",
+    inputSchema={
+        "type": "object", "required": ["project", "date_from", "date_to"], "additionalProperties": False,
+        "properties": {
+            "project": {"type": "string", "maxLength": 64},
+            "date_from": {"type": "string", "maxLength": 10},
+            "date_to": {"type": "string", "maxLength": 10},
+        },
+    },
+    annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False),
+)
+_ARGS = Draft202012Validator(_TOOL.inputSchema)
+
+
+def _unique_pairs(pairs):
+    values = dict(pairs)
+    if len(values) != len(pairs):
+        raise ValueError
+    return values
+
+
+@dataclass(frozen=True)
+class Settings:
+    config: dict = field(repr=False)
+    client_id: str = field(repr=False)
+    client_secret: str = field(repr=False)
+    refresh_token: str = field(repr=False)
+
+    @classmethod
+    def from_env(cls, env):
+        try:
+            path = Path(env[_CONFIG_ENV])
+            if not path.is_absolute():
+                raise ValueError
+            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), encoding="utf-8") as file:
+                info = os.fstat(file.fileno())
+                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                    raise ValueError
+                contents = file.read(_MAX_HTTP_BYTES + 1)
+                if len(contents) > _MAX_HTTP_BYTES:
+                    raise ValueError
+                config = validate_config(json.loads(contents, object_pairs_hook=_unique_pairs))
+            credentials = [env[f"YD_CRM_GOOGLE_{field}"] for field in ("CLIENT_ID", "CLIENT_SECRET", "REFRESH_TOKEN")]
+            if any(not re.fullmatch(r"[!-~]{1,2048}", value) for value in credentials):
+                raise ValueError
+            return cls(config, *credentials)
+        except (AttributeError, OSError, KeyError, ValueError, RecursionError):
+            raise CRMError("Проверьте закрытую конфигурацию CRM и переменные Google OAuth.") from None
+
+
+async def _json_request(client, method, url, **kwargs):
+    async with client.stream(method, url, **kwargs) as response:
+        if response.status_code != 200:
+            raise CRMError("Google API не предоставил данные CRM.")
+        payload = bytearray()
+        async for chunk in response.aiter_bytes(chunk_size=65536):
+            if len(payload) + len(chunk) > _MAX_HTTP_BYTES:
+                raise CRMError("Страница CRM превышает допустимый объём.")
+            payload.extend(chunk)
+    try:
+        data = json.loads(payload, object_pairs_hook=_unique_pairs)
+        if not isinstance(data, dict):
+            raise ValueError
+    except (ValueError, RecursionError):
+        raise CRMError("Google API вернул неожиданный формат CRM.") from None
+    return data
+
+
+async def _access_token(client, settings):
+    result = await _json_request(client, "POST", _OAUTH_URL, data={
+        "client_id": settings.client_id, "client_secret": settings.client_secret,
+        "refresh_token": settings.refresh_token, "grant_type": "refresh_token",
+    })
+    token = result.get("access_token")
+    if (
+        not isinstance(token, str) or not re.fullmatch(r"[!-~]{1,2048}", token)
+        or result.get("token_type", "").lower() != "bearer"
+        or ("scope" in result and result["scope"] != _READONLY_SCOPE)
+    ):
+        raise CRMError("Google OAuth не предоставил токен чтения Sheets.")
+    return token
+
+
+async def _values(client, spreadsheet_id, headers, *ranges):
+    url = f"{_SHEETS_URL}/{spreadsheet_id}/values:batchGet"
+    payload = await _json_request(
+        client, "GET", url, headers=headers,
+        params=[("ranges", item) for item in ranges] + [("majorDimension", "ROWS"), ("valueRenderOption", "FORMULA")],
+    )
+    batches = payload.get("valueRanges")
+    if (
+        payload.get("spreadsheetId") != spreadsheet_id or not isinstance(batches, list) or len(batches) != len(ranges)
+    ):
+        raise CRMError("Google API вернул неожиданные диапазоны CRM.")
+    result = []
+    for expected, batch in zip(ranges, batches):
+        if (
+            not isinstance(batch, dict) or type(batch.get("range")) is not str
+            or batch["range"].replace("'", "") != expected or batch.get("majorDimension", "ROWS") != "ROWS"
+            or not isinstance(batch.get("values", []), list)
+        ):
+            raise CRMError("Google API вернул неожиданные диапазоны CRM.")
+        result.append(batch.get("values", []))
+    return result
+
+
+async def _read_table(client, spreadsheet_id, headers, sheet, columns, count):
+    last_column = chr(ord("A") + len(columns) - 1)
+    [header] = await _values(client, spreadsheet_id, headers, f"{sheet}!A1:{last_column}1")
+    if len(header) != 1:
+        raise CRMError("Не найден заголовок подготовленной таблицы CRM.")
+    check_header(header[0], columns)
+    rows = []
+    for start in range(2, count + 2, _PAGE_ROWS):
+        end = min(start + _PAGE_ROWS - 1, count + 1)
+        [page] = await _values(client, spreadsheet_id, headers, f"{sheet}!A{start}:{last_column}{end}")
+        if len(page) != end - start + 1:
+            raise CRMError("Число строк CRM не совпадает с опубликованным срезом.")
+        rows.extend(page)
+    sentinel = count + 2
+    [extra] = await _values(client, spreadsheet_id, headers, f"{sheet}!A{sentinel}:{last_column}{sentinel}")
+    if extra:
+        raise CRMError("Число строк CRM не совпадает с опубликованным срезом.")
+    return rows
+
+
+async def _report(settings, args, transport):
+    cfg = settings.config
+    start, end = _day(args["date_from"]), _day(args["date_to"])
+    if args["project"] not in cfg["projects"].values() or start > end:
+        raise CRMError("Запрос выходит за пределы разрешённого проекта или периода.")
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    tls.load_verify_locations(cafile=certifi.where())
+    async with httpx.AsyncClient(
+        transport=transport, timeout=15, trust_env=False, follow_redirects=False,
+        verify=tls, headers={"Accept-Encoding": "identity"},
+    ) as client:
+        token = await _access_token(client, settings)
+        headers = {"Authorization": f"Bearer {token}"}
+        spreadsheet_id = cfg["spreadsheet_id"]
+        range_manifest = f"manifest!A1:B{len(MANIFEST)}"
+        [before] = await _values(client, spreadsheet_id, headers, range_manifest)
+        manifest = parse_manifest(before, cfg["dictionary_version"])
+        _, period, _, _, lead_count, link_count = manifest
+        if not period[0] <= start <= end <= period[1]:
+            raise CRMError("Запрос выходит за пределы разрешённого проекта или периода.")
+        rows = await _read_table(client, spreadsheet_id, headers, "leads", LEADS, lead_count)
+        links = await _read_table(client, spreadsheet_id, headers, "links", LINKS, link_count)
+        [after] = await _values(client, spreadsheet_id, headers, range_manifest)
+        if before != after:
+            raise CRMError("Срез CRM изменился во время чтения. Повторите после публикации.")
+    report = lead_report(cfg, manifest, rows, links, **args)
+    result = json.dumps(report, ensure_ascii=False, allow_nan=False)
+    if len(result.encode("utf-8")) > _MAX_OUTPUT_BYTES:
+        raise CRMError("Отчёт CRM превышает допустимый объём. Сузьте период.")
+    return result
+
+
+def create_server(settings, *, transport=None):
+    server = Server("ai-performance-crm-sheets")
+
+    @server.list_tools()
+    async def list_tools():
+        return [_TOOL]
+
+    @server.call_tool(validate_input=False)
+    async def call_tool(name, arguments):
+        try:
+            if name != _TOOL.name or not _ARGS.is_valid(arguments):
+                raise CRMError("Недопустимый инструмент или параметры CRM.")
+            report = await asyncio.wait_for(_report(settings, arguments, transport), timeout=_DEADLINE)
+            return [TextContent(type="text", text=report)]
+        except CRMError as exc:
+            message = str(exc)
+        except asyncio.TimeoutError:
+            message = "Истекло время чтения CRM."
+        except Exception:
+            message = "Не удалось получить подготовленный срез CRM."
+        return CallToolResult(isError=True, content=[TextContent(type="text", text=message)])
+
+    return server
+
+
+async def run(settings, *, transport=None):
+    server = create_server(settings, transport=transport)
+    async with stdio_server() as (reader, writer):
+        await server.run(reader, writer, server.create_initialization_options())
+
+
+def main_sync():
+    logging.disable(logging.CRITICAL)
+    try:
+        asyncio.run(run(Settings.from_env(os.environ)))
+    except CRMError as exc:
+        print(str(exc), file=sys.stderr)
+        raise SystemExit(1) from None
+    except Exception:
+        print("Не удалось запустить профиль чтения CRM.", file=sys.stderr)
+        raise SystemExit(1) from None
+
+
+if __name__ == "__main__":
+    main_sync()
