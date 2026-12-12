@@ -19,7 +19,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 import crm_sheets
 import crm_preflight
 from crm_ad_sources import _utm_targets
-from crm_leads import CRMError, LEADS, review_ref, validate_config
+from crm_leads import CRMError, LEADS, parse_manifest, review_ref, validate_config
 from phase1_routing import Counter, Registry, Scope
 from datetime import date
 
@@ -287,6 +287,40 @@ class CRMTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["attribution"]["confirmed_methods"]["client_id"], 0)
         self.assertNotIn("9.876543E+19", result.content[0].text)
 
+    async def test_date_only_export_is_preserved_in_report(self):
+        fixture = Fixture()
+        original_manifest = fixture.manifest
+
+        def date_only_manifest():
+            return [[key, "2026-12-11" if key == "exported_at" else value]
+                    for key, value in original_manifest()]
+
+        fixture.manifest = date_only_manifest
+        async with self.connect(fixture) as session:
+            result = await session.call_tool("crm_lead_quality_report", ARGS)
+        self.assertFalse(result.isError, result.content)
+        report = json.loads(result.content[0].text)
+        self.assertEqual(report["exported_at"], "2026-12-11")
+        self.assertEqual(report["exported_at_precision"], "date")
+
+    def test_manifest_export_precision_and_period(self):
+        manifest = dict(Fixture().manifest())
+        version = manifest["dictionary_version"]
+        for export, expected in (
+            ("2026-12-10", "2026-12-10"),
+            ("2026-12-09T22:00:00Z", "2026-12-09T22:00:00+00:00"),
+            ("2026-12-09", None),
+            ("2026-02-30", None),
+            ("2026-12-11T09:00:00", None),
+        ):
+            with self.subTest(export=export):
+                table = [[key, value] for key, value in {**manifest, "exported_at": export}.items()]
+                if expected is None:
+                    with self.assertRaises(CRMError):
+                        parse_manifest(table, version)
+                else:
+                    self.assertEqual(parse_manifest(table, version)[3].isoformat(), expected)
+
     async def test_read_only_preflight_builds_manifest_and_counts_distinct_cabinets(self):
         fixture = Fixture()
         transport = httpx.MockTransport(fixture.respond)
@@ -297,7 +331,7 @@ class CRMTest(unittest.IsolatedAsyncioTestCase):
         ), {"expected": 7, "configured": 1, "verified": 1, "passed": False})
         from argparse import Namespace
         result = await crm_preflight.check_sheets(cfg, Namespace(
-            snapshot_id="fixture-snapshot", exported_at="2026-12-11T01:00:00+03:00",
+            snapshot_id="fixture-snapshot", exported_at="2026-12-11",
             timezone="Europe/Moscow", rows=len(fixture.rows),
             date_from=ARGS["date_from"], date_to=ARGS["date_to"],
         ), transport=transport)
@@ -305,6 +339,7 @@ class CRMTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["diagnostic"]["exact_duplicate_rows"], 2)
         self.assertEqual(result["diagnostic"]["no_project_variants"], 1)
         self.assertEqual(dict(result["manifest"])["state"], "published")
+        self.assertEqual(dict(result["manifest"])["exported_at"], "2026-12-11")
 
     def test_literal_unexpanded_macro_is_not_attribution_evidence(self):
         row = lead("lead-1", utm=("yandex", "cpc", "{campaign_name}", "fixture-ad", ""))

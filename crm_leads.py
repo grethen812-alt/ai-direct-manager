@@ -137,9 +137,16 @@ def parse_manifest(table, dictionary_version):
         zone = ZoneInfo(manifest["timezone"])
     except (ValueError, ZoneInfoNotFoundError):
         raise CRMError(_FORMAT) from None
-    exported_at = _datetime(manifest["exported_at"])
+    export_value = manifest["exported_at"]
+    if len(export_value) == 10:
+        exported_at = export_day = _day(export_value)
+    else:
+        exported_at = _datetime(export_value)
+        if exported_at.tzinfo is None:
+            raise CRMError(_FORMAT)
+        export_day = exported_at.astimezone(zone).date()
     period = (_day(manifest["date_from"]), _day(manifest["date_to"]))
-    if exported_at.tzinfo is None or not period[0] <= period[1] <= exported_at.astimezone(zone).date():
+    if not period[0] <= period[1] <= export_day:
         raise CRMError(_FORMAT)
     if "link_rows" in manifest:
         # Old manifests remain readable. The former links sheet is never accessed.
@@ -341,7 +348,9 @@ def lead_report(config, manifest_data, leads, sources, review_key, *, project, d
     review_end = review_offset + 300
     return {
         "project": project, "date_from": date_from, "date_to": date_to,
-        "exported_at": exported_at.isoformat(), "dictionary_version": manifest["dictionary_version"],
+        "exported_at": exported_at.isoformat(),
+        "exported_at_precision": "datetime" if isinstance(exported_at, datetime) else "date",
+        "dictionary_version": manifest["dictionary_version"],
         "quality": _metrics(totals, partial=bool(stage_conflicts), gross_uncertain=gross_uncertain),
         "distribution": {
             "categories": {category: distribution[category] for category in config["categories"]},
