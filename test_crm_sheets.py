@@ -92,6 +92,9 @@ class Fixture:
         self.conflicting_visits = False
         self.no_direct_costs = False
         self.visit_after_lead = False
+        self.campaign_states = {101: "ON", 102: "ON"}
+        self.state_requests = []
+        self.cost_requests = []
 
     def yandex(self, request):
         path = request.url.path
@@ -103,12 +106,27 @@ class Fixture:
             if path == "/json/v5/clients":
                 assert body == {"method": "get", "params": {"FieldNames": ["ClientId"]}}
                 return httpx.Response(200, json={"result": {"Clients": [{"ClientId": 501}]}})
+            if path == "/json/v501/campaigns":
+                assert body["method"] == "get"
+                assert body["params"]["FieldNames"] == ["Id", "State"]
+                ids = body["params"]["SelectionCriteria"]["Ids"]
+                self.state_requests.append(ids)
+                return httpx.Response(200, json={"result": {"Campaigns": [
+                    {"Id": campaign, "State": self.campaign_states[campaign]}
+                    for campaign in ids if campaign in self.campaign_states
+                ]}})
             if path == "/json/v5/reports":
                 assert body["params"]["FieldNames"] == ["Date", "CampaignId", "Cost"]
-                assert body["params"]["SelectionCriteria"]["Filter"][0]["Values"] == ["101", "102"]
+                criteria = body["params"]["SelectionCriteria"]
+                ids = criteria["Filter"][0]["Values"]
+                assert set(ids) <= {"101", "102"}
+                self.cost_requests.append((ids, criteria["DateFrom"], criteria["DateTo"]))
                 if self.no_direct_costs:
                     return httpx.Response(403, text="fake-secret")
-                return httpx.Response(200, text="Date\tCampaignId\tCost\n2026-12-04\t101\t100.00\n2026-12-04\t102\t10.00\n",
+                costs = {"101": "100.00", "102": "10.00"}
+                return httpx.Response(200, text="Date\tCampaignId\tCost\n" + "".join(
+                    f"2026-12-04\t{campaign}\t{costs[campaign]}\n" for campaign in ids
+                ),
                                       headers={"Content-Type": "text/tab-separated-values"})
             assert path == "/json/v501/ads" and body["method"] == "get"
             assert body["params"]["SelectionCriteria"]["CampaignIds"] == [101, 102]
@@ -285,6 +303,73 @@ class CRMTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["coverage"]["invalid_lead_id_rows"], 2)
         self.assertTrue(report["coverage"]["deduplication_uncertain"])
         self.assertEqual(report["attribution"]["confirmed_methods"]["client_id"], 0)
+
+    async def test_campaign_selection_uses_fresh_states_and_same_period_and_ids_for_cpl(self):
+        fixture = Fixture()
+        fixture.rows = [row for row in fixture.rows if row[0] not in {"lead-d", "lead-g"}]
+        fixture.campaign_states[102] = "ARCHIVED"
+        async with self.connect(fixture) as session:
+            active = await session.call_tool("crm_lead_quality_report", ARGS)
+            archived = await session.call_tool("crm_lead_quality_report", {**ARGS, "campaign_ids": [102]})
+            all_states = await session.call_tool("crm_lead_quality_report", {**ARGS, "campaign_mode": "all"})
+            fixture.campaign_states = {101: "OFF", 102: "ARCHIVED"}
+            stopped = await session.call_tool("crm_lead_quality_report", ARGS)
+        expected = (
+            (active, ["101"], "100.00", 2, "50.00", "50.00", 1),
+            (archived, ["102"], "10.00", 1, "10.00", None, 2),
+            (all_states, ["101", "102"], "110.00", 3, "36.67", "55.00", 0),
+        )
+        for result, ids, amount, gross, cpl, qualified_cpl, outside in expected:
+            self.assertFalse(result.isError, result.content)
+            attribution = json.loads(result.content[0].text)["attribution"]
+            selection = attribution["campaign_selection"]
+            self.assertEqual([row["campaign_id"] for row in attribution["campaigns"]], ids)
+            self.assertEqual(selection["confirmed_outside_selection"]["gross_leads"], outside)
+            self.assertEqual(selection["quality"]["spend"]["amount"], amount)
+            self.assertEqual(selection["quality"]["gross_leads"], gross)
+            self.assertEqual(selection["quality"]["gross_cpl"], cpl)
+            self.assertEqual(selection["quality"]["qualified_cpl"], qualified_cpl)
+        self.assertEqual(json.loads(archived.content[0].text)["attribution"]["campaigns"][0]["state"], "ARCHIVED")
+        selection = json.loads(stopped.content[0].text)["attribution"]["campaign_selection"]
+        self.assertEqual(selection["quality"]["cost_status"], "no_campaigns")
+        self.assertEqual(fixture.state_requests, [[101, 102], [102], [101, 102], [101, 102]])
+        self.assertEqual(fixture.cost_requests, [
+            (ids, ARGS["date_from"], ARGS["date_to"]) for _, ids, *_ in expected
+        ])
+
+    async def test_unconfirmed_leads_and_cross_campaign_conflicts_stay_out_of_selection(self):
+        fixture = Fixture()
+        fixture.campaign_states[102] = "ARCHIVED"
+        fixture.conflicting_visits = True
+        async with self.connect(fixture) as session:
+            result = await session.call_tool("crm_lead_quality_report", ARGS)
+        self.assertFalse(result.isError, result.content)
+        result = json.loads(result.content[0].text)
+        attribution = result["attribution"]
+        self.assertEqual(attribution["without_confirmed_campaign"]["advertising"]["gross_leads"], 2)
+        self.assertEqual(attribution["campaign_selection"]["quality"]["gross_leads"], 1)
+        self.assertEqual(attribution["campaign_selection"]["quality"]["cost_status"], "incomplete_attribution")
+        self.assertIsNone(attribution["campaign_selection"]["quality"]["qualified_cpl"])
+
+    async def test_unavailable_state_and_foreign_campaign_fail_closed(self):
+        fixture = Fixture()
+        async with self.connect(fixture) as session:
+            for arguments in (
+                {**ARGS, "campaign_ids": [999]},
+                {**ARGS, "campaign_ids": [101], "campaign_mode": "all"},
+                {**ARGS, "campaign_ids": [101, 101]},
+            ):
+                denied = await session.call_tool("crm_lead_quality_report", arguments)
+                self.assertTrue(denied.isError)
+            self.assertEqual(fixture.state_requests, [])
+            del fixture.campaign_states[102]
+            result = await session.call_tool("crm_lead_quality_report", ARGS)
+        self.assertFalse(result.isError, result.content)
+        attribution = json.loads(result.content[0].text)["attribution"]
+        self.assertEqual(attribution["campaign_selection"]["status"], "incomplete")
+        self.assertIsNone(attribution["campaign_selection"]["quality"])
+        self.assertEqual(attribution["campaigns"], [])
+        self.assertEqual(fixture.cost_requests, [])
         self.assertNotIn("9.876543E+19", result.content[0].text)
 
     async def test_date_only_export_is_preserved_in_report(self):

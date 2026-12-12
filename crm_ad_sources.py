@@ -12,7 +12,7 @@ from zoneinfo import ZoneInfo
 
 import httpx
 
-from crm_leads import DECIMAL, DIRECT_ID, _datetime
+from crm_leads import CRMError, DECIMAL, DIRECT_ID, _datetime
 from phase1_metrika import report_query
 from phase1_readonly import (
     _DIRECT, _METRIKA, _check_direct_result, _direct_headers, _direct_json, _direct_report,
@@ -30,6 +30,8 @@ _AD_PARAMS = {
     "FieldNames": ["Id", "CampaignId"],
     "TextAdFieldNames": ["Href"], "ResponsiveAdFieldNames": ["Href"],
 }
+_STATES = {"ON", "OFF", "SUSPENDED", "ENDED", "ARCHIVED", "CONVERTED", "UNKNOWN"}
+_CAMPAIGN_SCOPE = "ID кампании не входит в разрешённую область проекта или периода."
 
 
 @dataclass
@@ -37,6 +39,9 @@ class AdSources:
     evidence: dict = field(default_factory=lambda: defaultdict(lambda: defaultdict(set)))
     spend: dict = field(default_factory=dict)
     status: dict = field(default_factory=lambda: {"direct_spend": "not_configured", "utm": "not_configured", "metrika": "not_configured"})
+    selection_mode: str = "active"
+    selection_status: str = "not_configured"
+    selected: dict = field(default_factory=dict)
 
 
 def _values_from_url(url):
@@ -81,6 +86,31 @@ def _scope_campaigns(config, registry, project, start, end):
                 raise ValueError
         grouped[name].append(item)
     return grouped
+
+
+async def _campaign_states(scope, items, transport):
+    headers = _direct_headers(scope)
+    await _require_direct_cabinet(scope, headers, transport, max_wait=MAX_RETRY_SECONDS)
+    url = f"{_DIRECT}/v501/campaigns"
+    ids = {int(item["campaign_id"]): (item["account"], item["campaign_id"]) for item in items}
+    states = {}
+    ordered = sorted(ids)
+    for offset in range(0, len(ordered), 100):
+        batch = ordered[offset:offset + 100]
+        async with _http_client(url, headers, operation="get", transport=transport, direct_campaigns=batch) as client:
+            data = await _direct_json(url, headers, {
+                "FieldNames": ["Id", "State"], "SelectionCriteria": {"Ids": batch},
+            }, client, max_wait=MAX_RETRY_SECONDS)
+        _check_direct_result(data, "campaigns", batch)
+        rows = data["result"]["Campaigns"]
+        if "LimitedBy" in data["result"] or sorted(row["Id"] for row in rows) != batch:
+            raise ValueError
+        for row in rows:
+            state = row["State"]
+            if state not in _STATES:
+                raise ValueError
+            states[ids[row["Id"]]] = state
+    return states
 
 
 async def _campaign_costs(scope, items, start, end, transport):
@@ -279,22 +309,50 @@ async def _visit_evidence(scope, item, candidates, earliest, latest, lookback, c
     return matches
 
 
-async def collect_ad_sources(config, registry, leads, *, project, start, end, zone, transport=None):
-    sources = AdSources()
+async def collect_ad_sources(config, registry, leads, *, project, start, end, zone,
+                             campaign_mode="active", campaign_ids=None, transport=None):
+    sources = AdSources(selection_mode=campaign_mode)
     if registry is None:
+        if campaign_ids is not None:
+            raise CRMError(_CAMPAIGN_SCOPE)
         return sources
     try:
         scopes = _scope_campaigns(config, registry, project, start, end)
     except ValueError:
+        if campaign_ids is not None:
+            raise CRMError(_CAMPAIGN_SCOPE) from None
+        sources.selection_status = "scope_unavailable"
         sources.status.update(direct_spend="scope_unavailable", utm="scope_unavailable", metrika="scope_unavailable")
         return sources
+    requested = set(map(str, campaign_ids)) if campaign_ids is not None else None
+    if requested is not None and not requested <= {
+        item["campaign_id"] for items in scopes.values() for item in items
+    }:
+        raise CRMError(_CAMPAIGN_SCOPE)
     if not scopes:
         return sources
+
+    states = {}
+    try:
+        for name, items in scopes.items():
+            candidates = [item for item in items if requested is None or item["campaign_id"] in requested]
+            if candidates:
+                states.update(await _campaign_states(registry.scopes[name], candidates, transport))
+    except Exception:
+        sources.selection_status = "incomplete"
+    else:
+        if campaign_mode == "active" and "UNKNOWN" in states.values():
+            sources.selection_status = "incomplete"
+        else:
+            sources.selection_status = "verified"
+            sources.selected = {key: state for key, state in states.items()
+                                if campaign_mode != "active" or state == "ON"}
 
     campaign_projects = defaultdict(set)
     for item in config["campaigns"]:
         campaign_projects[item["campaign_id"]].add(item["project"])
-    utm_ok = spend_ok = visit_ok = True
+    utm_ok = visit_ok = True
+    spend_ok = sources.selection_status == "verified"
     visit_configured = False
     catalog = []
     visits = []
@@ -312,8 +370,9 @@ async def collect_ad_sources(config, registry, leads, *, project, start, end, zo
                     roistat_candidates[row[6]].append((day, lead_id, row))
     for name, items in scopes.items():
         scope = registry.scopes[name]
-        single_product = [item for item in items if len(campaign_projects[item["campaign_id"]]) == 1]
-        if len(single_product) != len(items):
+        selected = [item for item in items if (item["account"], item["campaign_id"]) in sources.selected]
+        single_product = [item for item in selected if len(campaign_projects[item["campaign_id"]]) == 1]
+        if len(single_product) != len(selected):
             spend_ok = False
         if single_product:
             try:
@@ -338,7 +397,9 @@ async def collect_ad_sources(config, registry, leads, *, project, start, end, zo
             except Exception:
                 visit_ok = False
 
-    sources.status["direct_spend"] = "available" if spend_ok else "incomplete"
+    sources.status["direct_spend"] = (
+        "available" if sources.selected else "no_campaigns"
+    ) if spend_ok else "incomplete"
     sources.status["utm"] = "available" if utm_ok else "incomplete"
     if visit_configured:
         sources.status["metrika"] = "available" if visit_ok else "incomplete"

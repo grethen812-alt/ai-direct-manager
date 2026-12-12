@@ -241,6 +241,19 @@ def _increment(counts, category, stage, config):
     counts["trash_leads"] += category == config["trash_category"]
 
 
+def _cost_status(metrics, spend, complete_attribution):
+    if spend is None:
+        return "missing_data"
+    if not spend["currency"]:
+        return "currency_unknown"
+    if not complete_attribution:
+        return "incomplete_attribution"
+    for metric, denominator in (("gross_cpl", "gross_leads"), ("qualified_cpl", "qualified_leads")):
+        if metrics[denominator]:
+            metrics[metric] = str((Decimal(spend["amount"]) / metrics[denominator]).quantize(Decimal("0.01")))
+    return "computed" if metrics["gross_leads"] else "zero_denominator"
+
+
 def lead_report(config, manifest_data, leads, sources, review_key, *, project, date_from, date_to, review_offset=0):
     manifest, period, zone, exported_at, _ = manifest_data
     start, end = _day(date_from), _day(date_to)
@@ -250,6 +263,9 @@ def lead_report(config, manifest_data, leads, sources, review_key, *, project, d
     channel_counts = {channel: Counter() for channel in CHANNELS}
     campaign_counts = defaultdict(Counter)
     ad_counts = defaultdict(Counter)
+    selected_totals = Counter()
+    outside_selection = Counter()
+    without_campaign = {channel: Counter() for channel in CHANNELS}
     match_counts = Counter()
     matched_methods = Counter()
     distribution = Counter({category: 0 for category in config["categories"]})
@@ -304,46 +320,59 @@ def lead_report(config, manifest_data, leads, sources, review_key, *, project, d
         match_counts[match] += 1
         if channel == "advertising" and target is None:
             campaign_residual += 1
-        if target is not None:
+        if target is None:
+            _increment(without_campaign[channel], category, stage, config)
+        else:
             matched_methods.update({method for methods in evidence.values() for method in methods})
             account, campaign, ad = target
+            if (account, campaign) not in sources.selected:
+                _increment(outside_selection, category, stage, config)
+                continue
+            _increment(selected_totals, category, stage, config)
             _increment(campaign_counts[account, campaign], category, stage, config)
             if ad is not None:
                 _increment(ad_counts[account, campaign, ad], category, stage, config)
     spend_by_campaign = sources.spend
     complete_attribution = not (
         stage_conflicts or invalid_lead_ids or campaign_residual or nonpaid_link_conflicts or channel_counts["unknown"]["gross_leads"]
+        or sources.status["utm"] != "available" or sources.status["metrika"] in {"incomplete", "timeout"}
     )
     aggregated = []
-    for account, campaign in sorted(campaign_counts.keys() | spend_by_campaign.keys()):
+    for account, campaign in sorted(sources.selected):
         counts = campaign_counts[account, campaign]
         metrics = _metrics(counts)
         spend = spend_by_campaign.get((account, campaign))
-        cost_status = "missing_data"
-        if spend is not None:
-            cost_status = "incomplete_attribution"
-            if not spend["currency"]:
-                cost_status = "currency_unknown"
-            elif complete_attribution:
-                cost_status = "computed"
-                for key, denominator in (
-                    ("gross_cpl", counts["gross_leads"]), ("qualified_cpl", counts["qualified_leads"]),
-                ):
-                    if denominator:
-                        metrics[key] = str((Decimal(spend["amount"]) / denominator).quantize(Decimal("0.01")))
-                if not counts["gross_leads"]:
-                    cost_status = "zero_denominator"
+        cost_status = _cost_status(metrics, spend, complete_attribution)
         ads = [
             {"ad_id": ad, **_metrics(ad_values)}
             for (ad_account, ad_campaign, ad), ad_values in sorted(ad_counts.items())
             if (ad_account, ad_campaign) == (account, campaign)
         ]
         aggregated.append({
-            "account": account, "campaign_id": campaign, **metrics, "ads": ads,
+            "account": account, "campaign_id": campaign, "state": sources.selected[account, campaign],
+            **metrics, "ads": ads,
             "spend": {key: spend[key] for key in ("amount", "currency", "vat")} if spend is not None else None,
             "cost_status": cost_status,
             "without_ad": counts["gross_leads"] - sum(ad["gross_leads"] for ad in ads),
         })
+    selection_metrics = None
+    if sources.selection_status == "verified":
+        selection_metrics = _metrics(selected_totals)
+        spend = None
+        cost_status = "no_campaigns"
+        if sources.selected:
+            cost_status = "missing_data"
+            if sources.selected.keys() == spend_by_campaign.keys():
+                currencies = {item["currency"] for item in spend_by_campaign.values()}
+                if None in currencies:
+                    cost_status = "currency_unknown"
+                elif len(currencies) != 1:
+                    cost_status = "mixed_currency"
+                else:
+                    spend = {"amount": str(sum(Decimal(item["amount"]) for item in spend_by_campaign.values())),
+                             "currency": next(iter(currencies)), "vat": "included"}
+                    cost_status = _cost_status(selection_metrics, spend, complete_attribution)
+        selection_metrics.update(spend=spend, cost_status=cost_status)
     review.sort(key=lambda item: item["lead_ref"])
     review_end = review_offset + 300
     return {
@@ -363,6 +392,14 @@ def lead_report(config, manifest_data, leads, sources, review_key, *, project, d
             "advertising_without_campaign": campaign_residual,
             "non_advertising_source_conflicts": nonpaid_link_conflicts,
             "campaigns": aggregated,
+            "without_confirmed_campaign": {channel: _metrics(counts) for channel, counts in without_campaign.items()},
+            "campaign_selection": {
+                "mode": sources.selection_mode, "status": sources.selection_status,
+                "quality": selection_metrics,
+                "confirmed_outside_selection": (
+                    _metrics(outside_selection) if sources.selection_status == "verified" else None
+                ),
+            },
         },
         "review": review[review_offset:review_end],
         "review_total": len(review),

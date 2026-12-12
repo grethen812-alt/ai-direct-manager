@@ -32,7 +32,8 @@ _PAGE_ROWS = 1000
 _DEADLINE = 90
 _TOOL = Tool(
     name="crm_lead_quality_report",
-    description="Read lead quality, channel and confirmed ad attribution from the configured CRM snapshot.",
+    description=("Read project lead quality and campaign metrics. Defaults to currently active campaigns. "
+                 "Use campaign_mode=all for all statuses, or campaign_ids for specific campaigns."),
     inputSchema={
         "type": "object", "required": ["project", "date_from", "date_to"], "additionalProperties": False,
         "properties": {
@@ -40,7 +41,17 @@ _TOOL = Tool(
             "date_from": {"type": "string", "maxLength": 10},
             "date_to": {"type": "string", "maxLength": 10},
             "review_offset": {"type": "integer", "minimum": 0, "maximum": 50_000},
+            "campaign_mode": {
+                "type": "string", "enum": ["active", "all"],
+                "description": "Use current ON campaigns (default), or all permitted project campaigns.",
+            },
+            "campaign_ids": {
+                "type": "array", "minItems": 1, "uniqueItems": True,
+                "items": {"type": "integer", "minimum": 1, "maximum": 2**63 - 1},
+                "description": "Audit these permitted campaign IDs regardless of status. Omit campaign_mode.",
+            },
         },
+        "not": {"required": ["campaign_mode", "campaign_ids"]},
     },
     annotations=ToolAnnotations(readOnlyHint=True, destructiveHint=False),
 )
@@ -172,6 +183,8 @@ async def _read_table(client, spreadsheet_id, headers, sheet, columns, count):
 async def _report(settings, args, transport):
     cfg = settings.config
     start, end = _day(args["date_from"]), _day(args["date_to"])
+    ids = args.get("campaign_ids")
+    mode = "explicit" if ids is not None else args.get("campaign_mode", "active")
     if args["project"] not in cfg["projects"].values() or start > end or type(args.get("review_offset", 0)) is not int:
         raise CRMError("Запрос выходит за пределы разрешённого проекта или периода.")
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
@@ -196,11 +209,17 @@ async def _report(settings, args, transport):
     leads = parsed_leads(cfg, rows, zone, period)
     try:
         sources = await asyncio.wait_for(collect_ad_sources(
-            cfg, settings.registry, leads, project=args["project"], start=start, end=end, zone=zone, transport=transport,
+            cfg, settings.registry, leads, project=args["project"], start=start, end=end,
+            zone=zone, campaign_mode=mode, campaign_ids=ids, transport=transport,
         ), timeout=60)
     except asyncio.TimeoutError:
-        sources = AdSources(status=dict.fromkeys(("direct_spend", "utm", "metrika"), "timeout"))
-    report = lead_report(cfg, manifest, leads, sources, settings.review_key, **args)
+        sources = AdSources(
+            status=dict.fromkeys(("direct_spend", "utm", "metrika"), "timeout"),
+            selection_mode=mode, selection_status="timeout",
+        )
+    report = lead_report(cfg, manifest, leads, sources, settings.review_key, project=args["project"],
+                         date_from=args["date_from"], date_to=args["date_to"],
+                         review_offset=args.get("review_offset", 0))
     result = json.dumps(report, ensure_ascii=False, allow_nan=False)
     if len(result.encode("utf-8")) > _MAX_OUTPUT_BYTES:
         raise CRMError("Отчёт CRM превышает допустимый объём. Сузьте период.")
