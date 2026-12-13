@@ -432,18 +432,22 @@ def lead_report(config, manifest_data, leads, sources, review_key, *, project, d
             if ad is not None:
                 _increment(ad_counts[account, campaign, ad], category, stage, config)
     spend_by_campaign = sources.spend
+    campaign_evidence_available = sources.status["utm"] == "available" and sources.status["metrika"] in {
+        "available", "not_configured",
+    }
     complete_attribution = not (
         stage_conflicts or invalid_lead_ids or campaign_residual or nonpaid_link_conflicts or channel_counts["unknown"]["gross_leads"]
-        or sources.status["utm"] != "available" or sources.status["metrika"] in {"incomplete", "timeout"}
+        or not campaign_evidence_available
     )
+    evidence_uncertain = not campaign_evidence_available
     aggregated = []
     for account, campaign in sorted(sources.selected):
         counts = campaign_counts[account, campaign]
-        metrics = _metrics(counts)
+        metrics = _metrics(counts, partial=evidence_uncertain, gross_uncertain=evidence_uncertain)
         spend = spend_by_campaign.get((account, campaign))
         cost_status = _cost_status(metrics, spend, complete_attribution)
         ads = [
-            {"ad_id": ad, **_metrics(ad_values)}
+            {"ad_id": ad, **_metrics(ad_values, partial=evidence_uncertain, gross_uncertain=evidence_uncertain)}
             for (ad_account, ad_campaign, ad), ad_values in sorted(ad_counts.items())
             if (ad_account, ad_campaign) == (account, campaign)
         ]
@@ -452,11 +456,12 @@ def lead_report(config, manifest_data, leads, sources, review_key, *, project, d
             **metrics, "ads": ads,
             "spend": {key: spend[key] for key in ("amount", "currency", "vat")} if spend is not None else None,
             "cost_status": cost_status,
-            "without_ad": counts["gross_leads"] - sum(ad["gross_leads"] for ad in ads),
+            "without_ad": (counts["gross_leads"] - sum(ad["gross_leads"] for ad in ads)
+                           if campaign_evidence_available else None),
         })
     selection_metrics = None
     if sources.selection_status == "verified":
-        selection_metrics = _metrics(selected_totals)
+        selection_metrics = _metrics(selected_totals, partial=evidence_uncertain, gross_uncertain=evidence_uncertain)
         spend = None
         cost_status = "no_campaigns"
         if sources.selected:
@@ -498,9 +503,11 @@ def lead_report(config, manifest_data, leads, sources, review_key, *, project, d
             "without_confirmed_campaign": {channel: _metrics(counts) for channel, counts in without_campaign.items()},
             "campaign_selection": {
                 "mode": sources.selection_mode, "status": sources.selection_status,
+                "attribution_status": "available" if campaign_evidence_available else "incomplete",
                 "quality": selection_metrics,
                 "confirmed_outside_selection": (
-                    _metrics(outside_selection) if sources.selection_status == "verified" else None
+                    _metrics(outside_selection)
+                    if sources.selection_status == "verified" and campaign_evidence_available else None
                 ),
             },
         },
@@ -512,6 +519,8 @@ def lead_report(config, manifest_data, leads, sources, review_key, *, project, d
                      "invalid_lead_id_non_test_rows": invalid_non_test_rows,
                      "deduplication_uncertain": bool(invalid_lead_ids),
                      "breakdowns_partial": bool(stage_conflicts or invalid_lead_ids), "ad_sources": sources.status,
+                     "limitations": [{"source": name, "status": status} for name, status in sources.status.items()
+                                     if status not in {"available", "no_campaigns"}],
                      "campaign_spend_available": bool(spend_by_campaign)},
     }
 

@@ -5,7 +5,6 @@ import json
 import logging
 import os
 import re
-import socket
 import ssl
 import stat
 import sys
@@ -26,6 +25,7 @@ from crm_leads import (
     CRMError, LEADS, MANIFEST, _day, check_header, lead_report, parse_manifest,
     parsed_leads, validate_config, validate_source_dictionary,
 )
+from crm_network import RETRY_DELAYS, temporary_network_error
 from phase1_routing import PROFILE_ENV, REGISTRY_ENV, Registry
 
 _CONFIG_ENV = "YD_CRM_CONFIG_FILE"
@@ -39,7 +39,6 @@ _MAX_HTTP_BYTES = 2 * 1024 * 1024
 _MAX_OUTPUT_BYTES = 128 * 1024
 _PAGE_ROWS = 1000
 _DEADLINE = 90
-_GOOGLE_RETRY_DELAYS = (1, 2, 4)
 _TOOL = Tool(
     name="crm_lead_quality_report",
     description=("Read project lead quality and campaign metrics. Defaults to currently active campaigns. "
@@ -170,44 +169,30 @@ async def _read_json_response(client, method, url, **kwargs):
     return data
 
 
-def _temporary_network_error(exc):
-    seen = set()
-    current = exc
-    while current is not None and id(current) not in seen:
-        seen.add(id(current))
-        # A non-blocking TLS handshake may be waiting for network I/O when it times out.
-        if isinstance(current, ssl.SSLError) and not isinstance(
-            current, (ssl.SSLWantReadError, ssl.SSLWantWriteError),
-        ):
-            return False
-        if isinstance(current, socket.gaierror):
-            return current.errno == socket.EAI_AGAIN
-        # Some HTTP transports preserve the SSL error only in their message.
-        if "certificate verify failed" in str(current).lower().replace("_", " "):
-            return False
-        current = current.__cause__ or current.__context__
-    return isinstance(exc, (asyncio.TimeoutError, httpx.TimeoutException, httpx.NetworkError,
-                            httpx.RemoteProtocolError))
-
-
 async def _json_request(client, method, url, **kwargs):
+    attempt_timeout = 15
+    connect_timeout = 8
     if method == "POST" and url == _OAUTH_URL:
         service = "Google OAuth"
     elif method == "GET" and url.startswith(_SHEETS_URL + "/"):
         service = "Google Sheets"
+    elif method == "POST" and url == _ROISTAT_URL:
+        service = "Roistat"
+        attempt_timeout = 4
+        connect_timeout = 3
     else:
         return await _read_json_response(client, method, url, **kwargs)
-    for attempt in range(len(_GOOGLE_RETRY_DELAYS) + 1):
+    for attempt in range(len(RETRY_DELAYS) + 1):
         try:
             return await asyncio.wait_for(_read_json_response(
-                client, method, url, timeout=httpx.Timeout(15, connect=8), **kwargs,
-            ), timeout=15)
+                client, method, url, timeout=httpx.Timeout(attempt_timeout, connect=connect_timeout), **kwargs,
+            ), timeout=attempt_timeout)
         except (asyncio.TimeoutError, httpx.RequestError) as exc:
-            if attempt == len(_GOOGLE_RETRY_DELAYS) or not _temporary_network_error(exc):
+            if attempt == len(RETRY_DELAYS) or not temporary_network_error(exc):
                 raise CRMError(
                     f"{service}: сбой сети ({type(exc).__name__}), попыток: {attempt + 1}."
                 ) from None
-            await asyncio.sleep(_GOOGLE_RETRY_DELAYS[attempt])
+            await asyncio.sleep(RETRY_DELAYS[attempt])
 
 
 async def _roistat_visits(settings, project, start, end, zone, transport):
@@ -228,7 +213,7 @@ async def _roistat_visits(settings, project, start, end, zone, transport):
                 client, "POST", _ROISTAT_URL, params={"project": route["project_id"]},
                 headers={"Api-key": settings.roistat_tokens[project]},
                 json={"dimensions": ["marker_level_1"], "metrics": ["visits"], "period": period},
-            ), timeout=12)
+            ), timeout=25)
         if data.get("status") != "success" or len(data["data"]) != 1:
             raise ValueError
         report = data["data"][0]
@@ -357,6 +342,8 @@ async def _report(settings, args, transport):
     if source_dictionary is not None:
         report["source_dictionary"] = source_dictionary
     report["roistat"] = await _roistat_visits(settings, args["project"], start, end, zone, transport)
+    if report["roistat"]["status"] != "available":
+        report["coverage"]["limitations"].append({"source": "roistat", "status": report["roistat"]["status"]})
     result = json.dumps(report, ensure_ascii=False, allow_nan=False)
     if len(result.encode("utf-8")) > _MAX_OUTPUT_BYTES:
         raise CRMError("Отчёт CRM превышает допустимый объём. Сузьте период.")

@@ -13,6 +13,7 @@ from zoneinfo import ZoneInfo
 import httpx
 
 from crm_leads import CRMError, DECIMAL, DIRECT_ID, _datetime
+from crm_network import retry_read
 from phase1_metrika import report_query
 from phase1_readonly import (
     _DIRECT, _METRIKA, _check_direct_result, _direct_headers, _direct_json, _direct_report,
@@ -90,7 +91,8 @@ def _scope_campaigns(config, registry, project, start, end):
 
 async def _campaign_states(scope, items, transport):
     headers = _direct_headers(scope)
-    await _require_direct_cabinet(scope, headers, transport, max_wait=MAX_RETRY_SECONDS)
+    await retry_read(_require_direct_cabinet, scope, headers, transport,
+                     max_wait=MAX_RETRY_SECONDS, attempt_timeout=15)
     url = f"{_DIRECT}/v501/campaigns"
     ids = {int(item["campaign_id"]): (item["account"], item["campaign_id"]) for item in items}
     states = {}
@@ -98,9 +100,9 @@ async def _campaign_states(scope, items, transport):
     for offset in range(0, len(ordered), 100):
         batch = ordered[offset:offset + 100]
         async with _http_client(url, headers, operation="get", transport=transport, direct_campaigns=batch) as client:
-            data = await _direct_json(url, headers, {
+            data = await retry_read(_direct_json, url, headers, {
                 "FieldNames": ["Id", "State"], "SelectionCriteria": {"Ids": batch},
-            }, client, max_wait=MAX_RETRY_SECONDS)
+            }, client, max_wait=MAX_RETRY_SECONDS, attempt_timeout=15)
         _check_direct_result(data, "campaigns", batch)
         rows = data["result"]["Campaigns"]
         if "LimitedBy" in data["result"] or sorted(row["Id"] for row in rows) != batch:
@@ -123,7 +125,7 @@ async def _campaign_costs(scope, items, start, end, transport):
         first = start
         while first <= end:
             last = min(first + timedelta(days=max_days - 1), end)
-            raw = await _direct_report(scope, headers, transport, {
+            raw = await retry_read(_direct_report, scope, headers, transport, {
                 "date_from": first.isoformat(), "date_to": last.isoformat(),
                 "campaign_ids": batch, "report_type": "CAMPAIGN_PERFORMANCE_REPORT",
                 "field_names": ["Date", "CampaignId", "Cost"],
@@ -152,7 +154,8 @@ async def _ads_catalog(scope, items, transport):
     campaigns = {int(item["campaign_id"]): item for item in items}
     headers = _direct_headers(scope)
     catalog = []
-    await _require_direct_cabinet(scope, headers, transport, max_wait=MAX_RETRY_SECONDS)
+    await retry_read(_require_direct_cabinet, scope, headers, transport,
+                     max_wait=MAX_RETRY_SECONDS, attempt_timeout=15)
     url = f"{_DIRECT}/v501/ads"
     ids = sorted(campaigns)
     for index in range(0, len(ids), 100):
@@ -160,9 +163,9 @@ async def _ads_catalog(scope, items, transport):
         offset = 0
         async with _http_client(url, headers, operation="get", transport=transport, direct_campaigns=batch) as client:
             while True:
-                data = await _direct_json(url, headers, {
+                data = await retry_read(_direct_json, url, headers, {
                     **_AD_PARAMS, "SelectionCriteria": {"CampaignIds": batch}, "Page": {"Offset": offset, "Limit": 500},
-                }, client, max_wait=MAX_RETRY_SECONDS)
+                }, client, max_wait=MAX_RETRY_SECONDS, attempt_timeout=15)
                 _check_direct_result(data, "ads", batch)
                 for ad in data["result"]["Ads"]:
                     item = campaigns[ad["CampaignId"]]
@@ -210,6 +213,11 @@ def _timestamp(value, zone):
     return dt if dt.tzinfo else dt.replace(tzinfo=zone)
 
 
+async def _metrika_page(client, url, headers, params):
+    async with client.stream("GET", url, headers=headers, params=params, timeout=15) as response:
+        return await _body(response, {"application/json"})
+
+
 async def _visit_rows(scope, item, counter, keys, first, last, transport, *, by_roistat):
     campaign = item["campaign_id"]
     base = _visit_filter([int(campaign)], scope.entry_urls, scope.entry_pages)
@@ -236,8 +244,7 @@ async def _visit_rows(scope, item, counter, keys, first, last, transport, *, by_
             url, headers, operation="metrika", transport=transport,
             counter_id=counter.id, metrika_query=httpx.QueryParams(params),
         ) as client:
-            async with client.stream("GET", url, headers=headers, params=params, timeout=30) as response:
-                raw = await _body(response, {"application/json"})
+            raw = await retry_read(_metrika_page, client, url, headers, params, attempt_timeout=15)
         page = json.loads(raw, object_pairs_hook=_unique_json_keys)
         rows, total = page["data"], page["total_rows"]
         if (

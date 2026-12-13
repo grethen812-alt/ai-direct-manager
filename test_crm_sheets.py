@@ -342,6 +342,83 @@ class CRMTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("HTTP 403", result["failures"]["demo/demo-cab"])
         self.assertNotIn("hidden-content", json.dumps(result))
 
+    async def test_metrika_discovery_resumes_completed_scopes_and_retries_only_pending_scopes(self):
+        cfg = fixture_config()
+        original = settings(cfg)
+        other_scope = replace(original.registry.scopes["demo-cab"], client_id=509, product="other",
+                              campaign_ids=(309,), direct_campaign_ids=(309,), counters={})
+        cfg["campaigns"].append({"project": "other", "account": "other-cab", "campaign_id": "309", "ad_ids": []})
+        cfg = replace(original, registry=Registry({**original.registry.scopes, "other-cab": other_scope}))
+        visits = []
+        interrupted, failures = True, 1
+
+        async def collect(scope, items, transport=None, progress=None):
+            nonlocal failures
+            visits.append(scope.client_id)
+            if scope.client_id == 509:
+                if interrupted:
+                    await asyncio.Future()
+                if failures:
+                    failures -= 1
+                    raise crm_metrika_discover.RetryableScope("Временный сбой")
+            return [{"account": item["account"], "campaign_id": int(item["campaign_id"]),
+                     "counter_ids": [202], "entry_pages": [{"domain": "example.test", "path": "/landing"}],
+                     "unresolved_destinations": 0} for item in items]
+
+        with tempfile.TemporaryDirectory() as directory:
+            checkpoint = Path(directory) / "results.json"
+            with patch("crm_metrika_discover.discovery_for_scope", side_effect=collect):
+                initial = await crm_metrika_discover.discover(
+                    cfg, date(2026, 12, 4), checkpoint=checkpoint, deadline=0.25,
+                )
+                self.assertEqual(initial["state"], "incomplete")
+                self.assertTrue(initial["deadline_reached"])
+                self.assertEqual(initial["summary"]["other"]["failed_campaigns"], 1)
+                saved = json.loads(checkpoint.read_text())
+                self.assertEqual(set(saved["completed"]), {"demo/demo-cab"})
+                self.assertEqual(checkpoint.stat().st_mode & 0o777, 0o600)
+                interrupted = False
+                resumed = await crm_metrika_discover.discover(
+                    cfg, date(2026, 12, 4), checkpoint=checkpoint, delays=(0,),
+                )
+                self.assertEqual(resumed["state"], "review_required")
+                self.assertEqual(resumed["resumed_scopes"], 1)
+                self.assertEqual(visits, [501, 509, 509, 509])
+                with self.assertRaises(CRMError):
+                    await crm_metrika_discover.discover(cfg, date(2026, 12, 5), checkpoint=checkpoint)
+
+    async def test_incomplete_ad_evidence_keeps_crm_counts_and_suppresses_campaign_conclusions(self):
+        fixture = Fixture()
+
+        def responder(request):
+            if request.url.path.endswith("/ads"):
+                return httpx.Response(403)
+            return fixture.respond(request)
+
+        report = json.loads(await crm_sheets._report(settings(), ARGS, httpx.MockTransport(responder)))
+        self.assertEqual(report["quality"]["gross_leads"], 7)
+        selection = report["attribution"]["campaign_selection"]
+        self.assertEqual(selection["attribution_status"], "incomplete")
+        for key in ("gross_leads", "qualified_leads", "gross_cpl", "qualified_cpl"):
+            self.assertIsNone(selection["quality"][key])
+        self.assertIn({"source": "utm", "status": "incomplete"}, report["coverage"]["limitations"])
+
+    async def test_audit_retries_direct_and_metrika_reads_after_network_failure(self):
+        fixture = Fixture()
+        failures = {"api.direct.yandex.com", "api-metrika.yandex.net"}
+
+        def responder(request):
+            if request.url.host in failures:
+                failures.remove(request.url.host)
+                raise httpx.ReadTimeout("private-network-message")
+            return fixture.respond(request)
+
+        with patch("crm_network.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            report = json.loads(await crm_sheets._report(settings(), ARGS, httpx.MockTransport(responder)))
+        self.assertEqual([call.args for call in sleep.await_args_list], [(1,), (1,)])
+        self.assertEqual(report["coverage"]["ad_sources"]["metrika"], "available")
+        self.assertEqual(report["attribution"]["campaign_selection"]["attribution_status"], "available")
+
     def test_source_review_counts_unique_nontest_leads_and_flags_conflicts(self):
         blank = ("demo", date(2026, 12, 4), "unknown")
 
