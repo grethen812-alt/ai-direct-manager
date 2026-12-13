@@ -326,6 +326,67 @@ class CRMTest(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(any("попытка 2/4" in line for line in progress))
         self.assertNotIn("private-network-message", " ".join(progress))
 
+    async def test_active_discovery_refreshes_states_and_reads_only_new_active_campaigns(self):
+        state = {101: "ON", 102: "ARCHIVED"}
+        fields_requested = []
+
+        def responder(request):
+            params = json.loads(request.content)["params"]
+            if request.url.path.endswith("/clients"):
+                return httpx.Response(200, json={"result": {"Clients": [{"ClientId": 501}]}})
+            ids = params["SelectionCriteria"].get("Ids", params["SelectionCriteria"].get("CampaignIds"))
+            if request.url.path.endswith("/campaigns"):
+                metadata = "UnifiedCampaignFieldNames" in params
+                fields_requested.append(("metadata" if metadata else "state", ids))
+                return httpx.Response(200, json={"result": {"Campaigns": [
+                    {"Id": campaign, "State": state[campaign], "Type": "UNIFIED_CAMPAIGN",
+                     "UnifiedCampaign": {"CounterIds": {"Items": [202]}}} for campaign in ids
+                ]}})
+            fields_requested.append(("ads", ids))
+            return httpx.Response(200, json={"result": {"Ads": []}})
+
+        transport = httpx.MockTransport(responder)
+        with tempfile.TemporaryDirectory() as directory:
+            checkpoint = Path(directory) / "active.json"
+            first = await crm_metrika_discover.discover(
+                settings(), date(2026, 12, 4), checkpoint=checkpoint, mode="active", transport=transport,
+            )
+            self.assertEqual(first["summary"]["demo"]["selected_campaigns"], 1)
+            self.assertEqual(fields_requested, [("state", [101, 102]), ("metadata", [101]), ("ads", [101])])
+            fields_requested.clear()
+            state[102] = "ON"
+            resumed = await crm_metrika_discover.discover(
+                settings(), date(2026, 12, 4), checkpoint=checkpoint, mode="active", transport=transport,
+            )
+            self.assertEqual(resumed["summary"]["demo"]["selected_campaigns"], 2)
+            self.assertEqual(fields_requested, [("state", [101, 102]), ("metadata", [102]), ("ads", [102])])
+        fields_requested.clear()
+        state[102] = "ARCHIVED"
+        requested = await crm_metrika_discover.discover(
+            settings(), date(2026, 12, 4), campaign_ids=[102], transport=transport,
+        )
+        self.assertEqual(requested["candidates"]["demo"][0]["state"], "ARCHIVED")
+        self.assertEqual(fields_requested, [("metadata", [102]), ("ads", [102])])
+
+    async def test_audit_collects_metadata_for_selected_campaigns_without_a_metrika_scope(self):
+        cfg = settings()
+        selected = {("demo-cab", "101"): "ON"}
+        item = cfg.config["campaigns"][0]
+        item.pop("metrika_scope")
+        with patch("crm_metrika_discover.discovery_for_scope", new_callable=AsyncMock) as discovery:
+            discovery.return_value = [{
+                "account": "demo-cab", "campaign_id": 101, "counter_ids": [202],
+                "entry_pages": [{"domain": "example.test", "path": "/landing"}],
+            }]
+            report = await crm_metrika_discover.audit_candidates(
+                cfg.config, cfg.registry, "demo", date(2026, 12, 1), date(2026, 12, 10), selected, None,
+            )
+        self.assertEqual(discovery.await_args.args[1], [item])
+        self.assertEqual(report, {"status": "review_required", "campaigns": [
+            {"account": "demo-cab", "campaign_id": 101, "counter_candidates": 1, "landing_candidates": 1},
+        ], "expected": 1})
+        self.assertNotIn("example.test", json.dumps(report))
+
     async def test_metrika_discovery_reports_incomplete_without_retrying_denied_account(self):
         requests = []
 

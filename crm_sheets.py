@@ -341,7 +341,14 @@ async def _report(settings, args, transport):
                          review_offset=args.get("review_offset", 0))
     if source_dictionary is not None:
         report["source_dictionary"] = source_dictionary
-    report["roistat"] = await _roistat_visits(settings, args["project"], start, end, zone, transport)
+    # The commissioning CLI uses Settings from this module; import its reusable read path lazily.
+    from crm_metrika_discover import audit_candidates
+
+    report["roistat"], report["metrika_candidates"] = await asyncio.gather(
+        _roistat_visits(settings, args["project"], start, end, zone, transport),
+        audit_candidates(cfg, settings.registry, args["project"], start, end, sources.selected, transport,
+                         active_only=mode == "active"),
+    )
     if report["roistat"]["status"] != "available":
         report["coverage"]["limitations"].append({"source": "roistat", "status": report["roistat"]["status"]})
     result = json.dumps(report, ensure_ascii=False, allow_nan=False)
