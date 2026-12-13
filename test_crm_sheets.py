@@ -22,6 +22,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 import crm_sheets
 import crm_preflight
 import crm_metrika_discover
+import crm_metrika_verify
 from crm_ad_sources import _utm_targets
 from crm_leads import CRMError, LEADS, parse_manifest, review_ref, validate_config
 from phase1_routing import Counter, Registry, Scope
@@ -208,6 +209,78 @@ class Fixture:
             "spreadsheetId": "foreign-sheet" if self.wrong_file else "synthetic-sheet",
             "valueRanges": batches,
         })
+
+
+class MetrikaVerificationTest(unittest.IsolatedAsyncioTestCase):
+    async def test_exact_filters_resume_and_manual_review(self):
+        day = date(2026, 12, 4)
+        candidate = {"account": "demo-cab", "state": "ON", "unresolved_destinations": 0,
+                     "entry_pages": [{"domain": "example.test", "path": "/landing"}]}
+        source = {"state": "review_required", "mode": "active", "summary": {"demo": {"selected_campaigns": 2}},
+                  "candidates": {"demo": [{**candidate, "campaign_id": 101, "counter_ids": [202]},
+                                          {**candidate, "campaign_id": 102, "counter_ids": [202, 303]}]}}
+        calls = []
+
+        def upstream(request):
+            calls.append(request.url.path)
+            self.assertEqual(request.method, "GET")
+            self.assertEqual(request.headers["authorization"], "OAuth fake-token")
+            if request.url.path == "/management/v1/counter/202":
+                return httpx.Response(200, json={"counter": {"id": 202, "name": "private name"}})
+            self.assertEqual(request.url.path, "/stat/v1/data")
+            self.assertEqual(request.url.params["id"], "202")
+            self.assertEqual(request.url.params["filters"],
+                             "(ym:s:lastDirectClickOrder==101) AND "
+                             "((ym:s:startURLDomain=='example.test' AND ym:s:startURLPath=='/landing'))")
+            return httpx.Response(200, json={"data": [{"metrics": [9]}], "sampled": False, "total_rows": 1,
+                                             "contains_sensitive_data": True})
+
+        with tempfile.TemporaryDirectory() as root:
+            output = Path(root) / "review.json"
+            kwargs = {"transport": httpx.MockTransport(upstream)}
+            tokens = [("YD_METRIKA_TOKEN", "fake-token")]
+            first = await crm_metrika_verify.verify(settings(), source, day, day, tokens, output, **kwargs)
+            self.assertEqual(first["summary"]["demo"], {"active": 2, "verified": 1, "ambiguous": 1})
+            self.assertEqual([row["campaign_id"] for row in first["needs_confirmation"]], [102])
+            self.assertEqual(output.stat().st_mode & 0o777, 0o600)
+            self.assertNotIn("fake-token", output.read_text())
+            self.assertNotIn("private name", output.read_text())
+            second = await crm_metrika_verify.verify(settings(), source, day, day, tokens, output, **kwargs)
+            self.assertEqual(first, second)
+            self.assertEqual(calls, ["/management/v1/counter/202", "/stat/v1/data"])
+            source["candidates"]["demo"][0]["entry_pages"][0]["path"] = "/landing?yclid=123"
+            with self.assertRaises(CRMError):
+                await crm_metrika_verify.verify(settings(), source, day, day, tokens, output, **kwargs)
+
+    async def test_network_attempts_and_missing_evidence(self):
+        day = date(2026, 12, 4)
+        source = {"state": "review_required", "mode": "active", "summary": {"demo": {"selected_campaigns": 1}},
+                  "candidates": {"demo": [{"account": "demo-cab", "campaign_id": 101, "state": "ON",
+                                           "counter_ids": [202], "unresolved_destinations": 0,
+                                           "entry_pages": [{"domain": "example.test", "path": "/landing"}]}]}}
+        attempts = 0
+
+        def upstream(request):
+            nonlocal attempts
+            if request.url.path == "/management/v1/counter/202":
+                attempts += 1
+                if attempts < 4:
+                    raise httpx.ConnectTimeout("Synthetic timeout")
+                return httpx.Response(200, json={"counter": {"id": 202}})
+            return httpx.Response(200, json={"data": [{"metrics": [0]}], "sampled": False, "total_rows": 1})
+
+        with tempfile.TemporaryDirectory() as root, patch("crm_network.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            output = Path(root) / "review.json"
+            kwargs = {"transport": httpx.MockTransport(upstream)}
+            empty = await crm_metrika_verify.verify(settings(), source, day, day, [], output, **kwargs)
+            self.assertEqual(empty["results"][0]["status"], "credentials_unavailable")
+            result = await crm_metrika_verify.verify(
+                settings(), source, day, day, [("YD_METRIKA_TOKEN", "fake-token")], output, **kwargs,
+            )
+            self.assertEqual(result["results"][0]["status"], "no_complete_visit_evidence")
+            self.assertEqual(result["needs_confirmation"], [])
+            self.assertEqual(attempts, 4)
+            self.assertEqual(sleep.await_count, 3)
 
 
 class CRMTest(unittest.IsolatedAsyncioTestCase):
