@@ -76,7 +76,7 @@ def install_dictionary(source, directory):
     return {"source_dictionary_version": version}
 
 
-async def check_sheets(settings, args, *, transport=None):
+async def check_sheets(settings, args, *, transport=None, rows=None):
     config, source_dictionary, known_sources = settings.source_configuration(
         getattr(args, "source_dictionary_version", None)
     )
@@ -89,15 +89,18 @@ async def check_sheets(settings, args, *, transport=None):
     # Validate the values as the reader will see them when the owner publishes the snapshot.
     reader_manifest = [[key, "published" if key == "state" else value] for key, value in row_manifest]
     _, period, zone, _, count = parse_manifest(reader_manifest, config["dictionary_version"])
-    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    tls.load_verify_locations(cafile=certifi.where())
-    async with httpx.AsyncClient(
-        transport=transport, timeout=15, trust_env=False, follow_redirects=False,
-        verify=tls, headers={"Accept-Encoding": "identity"},
-    ) as client:
-        token = await _access_token(client, settings)
-        headers = {"Authorization": f"Bearer {token}"}
-        rows = await _read_table(client, config["spreadsheet_id"], headers, "leads", LEADS, count)
+    if rows is None:
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        tls.load_verify_locations(cafile=certifi.where())
+        async with httpx.AsyncClient(
+            transport=transport, timeout=15, trust_env=False, follow_redirects=False,
+            verify=tls, headers={"Accept-Encoding": "identity"},
+        ) as client:
+            token = await _access_token(client, settings)
+            headers = {"Authorization": f"Bearer {token}"}
+            rows = await _read_table(client, config["spreadsheet_id"], headers, "leads", LEADS, count)
+    elif len(rows) != count:
+        raise CRMError("Число прочитанных строк не совпало с размером среза.")
     groups = parsed_leads(config, rows, zone, period)
     diagnostic = Counter()
     projects, stages, sources = Counter(), Counter(), Counter()
