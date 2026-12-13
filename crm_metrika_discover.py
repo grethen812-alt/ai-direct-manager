@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from crm_ad_sources import _AD_PARAMS, _scope_campaigns
+from crm_ad_sources import ADS_CAMPAIGN_LIMIT, _scope_campaigns
 from crm_leads import CRMError, _day
 from crm_network import RETRY_DELAYS, temporary_network_error
 from crm_sheets import Settings, _read_private_config, _unique_pairs
@@ -27,12 +27,17 @@ from phase1_readonly import (
 )
 from phase1_reports import MAX_RETRY_SECONDS
 from phase1_routing import _DOMAIN, _PATH
+from tools_direct_extra import request_with_retry
 
 _COUNTER_FIELDS = {
     "TextCampaign": "TextCampaignFieldNames",
     "UnifiedCampaign": "UnifiedCampaignFieldNames",
     "CpmBannerCampaign": "CpmBannerCampaignFieldNames",
 }
+_LANDING_AD_FIELDS = (
+    "TextAd", "ResponsiveAd", "TextImageAd", "TextAdBuilderAd",
+    "CpcVideoAdBuilderAd", "CpmBannerAdBuilderAd", "CpmVideoAdBuilderAd",
+)
 _REQUEST_TIMEOUT = 15
 _SCOPE_DEADLINE = 180
 _ROUND_DELAYS = (10, 30)
@@ -77,8 +82,34 @@ async def _read_direct(request, label, progress):
             code = exc.response.status_code
             error = RetryableScope if code in {429, 500, 502, 503, 504} else CRMError
             raise error(f"{label}: HTTP {code}") from None
+        except CRMError as exc:
+            raise CRMError(f"{label}: {exc}") from None
         except Exception as exc:
             raise CRMError(f"{label}: ответ отклонён ({type(exc).__name__})") from None
+
+
+async def _landing_ads_page(client, url, headers, params):
+    response = await request_with_retry(
+        client, url, headers=headers, json_body={"method": "get", "params": params},
+        timeout=_REQUEST_TIMEOUT, max_wait=MAX_RETRY_SECONDS,
+    )
+    if response.status_code in {429, 500, 502, 503, 504}:
+        response.raise_for_status()
+    try:
+        payload = response.json()
+    except ValueError:
+        response.raise_for_status()
+        raise CRMError("Ads.get: неожиданный формат ответа") from None
+    if isinstance(payload, dict) and "error" in payload:
+        error = payload["error"]
+        code = error.get("error_code") if isinstance(error, dict) else None
+        if type(code) is int:
+            raise CRMError(f"Ads.get: ошибка API {code}")
+        raise CRMError("Ads.get: ошибка API без числового кода")
+    response.raise_for_status()
+    if not isinstance(payload, dict) or not isinstance(payload.get("result"), dict):
+        raise CRMError("Ads.get: неожиданный формат ответа")
+    return payload
 
 
 async def discovery_for_scope(scope, items, transport, progress=None):
@@ -118,17 +149,21 @@ async def discovery_for_scope(scope, items, transport, progress=None):
                         raise ValueError
                     entry["counter_ids"].add(counter_id)
 
-        url = f"{_DIRECT}/v501/ads"
+    url = f"{_DIRECT}/v501/ads"
+    for offset in range(0, len(ordered), ADS_CAMPAIGN_LIMIT):
+        batch = ordered[offset:offset + ADS_CAMPAIGN_LIMIT]
         page_offset = 0
         async with _http_client(url, headers, operation="get", transport=transport, direct_campaigns=batch) as client:
             while True:
                 params = {
-                    **_AD_PARAMS, "SelectionCriteria": {"CampaignIds": batch},
+                    "FieldNames": ["Id", "CampaignId"],
+                    **{name + "FieldNames": ["Href"] for name in _LANDING_AD_FIELDS},
+                    "SelectionCriteria": {"CampaignIds": batch},
                     "Page": {"Offset": page_offset, "Limit": 500},
                 }
                 response = await _read_direct(
-                    lambda: _direct_json(url, headers, params, client, max_wait=MAX_RETRY_SECONDS),
-                    f"Посадочные страницы, пачка {offset // 100 + 1}, смещение {page_offset}", progress,
+                    lambda: _landing_ads_page(client, url, headers, params),
+                    f"Посадочные страницы, пачка {offset // ADS_CAMPAIGN_LIMIT + 1}, смещение {page_offset}", progress,
                 )
                 _check_direct_result(response, "ads", batch)
                 rows = response["result"]["Ads"]
@@ -138,7 +173,7 @@ async def discovery_for_scope(scope, items, transport, progress=None):
                         continue
                     entry = entries[ad["CampaignId"]]
                     pages = {landing_page((ad.get(name) or {}).get("Href"))
-                             for name in ("TextAd", "ResponsiveAd")} - {None}
+                             for name in _LANDING_AD_FIELDS} - {None}
                     if pages:
                         entry["entry_pages"].update(pages)
                     else:

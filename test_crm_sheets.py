@@ -342,6 +342,61 @@ class CRMTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("HTTP 403", result["failures"]["demo/demo-cab"])
         self.assertNotIn("hidden-content", json.dumps(result))
 
+    async def test_metrika_ads_batches_stop_at_ten_and_paginate_each_batch(self):
+        cfg = settings()
+        campaigns = list(range(101, 112))
+        scope = replace(cfg.registry.scopes["demo-cab"], campaign_ids=tuple(campaigns),
+                        direct_campaign_ids=tuple(campaigns))
+        checks = []
+
+        def responder(request):
+            params = json.loads(request.content)["params"]
+            if request.url.path.endswith("/clients"):
+                return httpx.Response(200, json={"result": {"Clients": [{"ClientId": 501}]}})
+            if request.url.path.endswith("/campaigns"):
+                self.assertEqual(params["SelectionCriteria"]["Ids"], campaigns)
+                return httpx.Response(200, json={"result": {"Campaigns": [
+                    {"Id": campaign, "Type": "UNIFIED_CAMPAIGN", "State": "ON"} for campaign in campaigns
+                ]}})
+            ids = params["SelectionCriteria"]["CampaignIds"]
+            offset = params["Page"]["Offset"]
+            checks.append((ids, offset))
+            self.assertLessEqual(len(ids), 10)
+            self.assertEqual(params["CpmVideoAdBuilderAdFieldNames"], ["Href"])
+            result = {"Ads": [{"CampaignId": ids[0], "Id": 1000 + offset,
+                               "CpmVideoAdBuilderAd": {"Href": "https://example.test/video"}}]}
+            if ids == campaigns[:10] and offset == 0:
+                result["LimitedBy"] = 1
+            return httpx.Response(200, json={"result": result})
+
+        entries = await crm_metrika_discover.discovery_for_scope(
+            scope, [{"account": "demo-cab", "campaign_id": str(campaign), "ad_ids": []} for campaign in campaigns],
+            httpx.MockTransport(responder),
+        )
+        self.assertEqual(checks, [(campaigns[:10], 0), (campaigns[:10], 1), (campaigns[10:], 0)])
+        self.assertEqual(entries[0]["entry_pages"], [{"domain": "example.test", "path": "/video"}])
+        self.assertEqual(entries[-1]["entry_pages"], [{"domain": "example.test", "path": "/video"}])
+
+    async def test_metrika_discovery_keeps_ads_api_code_without_error_body(self):
+        fixture = Fixture()
+
+        def responder(request):
+            if request.url.path.endswith("/campaigns"):
+                return httpx.Response(200, json={"result": {"Campaigns": [
+                    {"Id": i, "Type": "UNIFIED_CAMPAIGN", "State": "ON"} for i in (101, 102)
+                ]}})
+            if request.url.path.endswith("/ads"):
+                return httpx.Response(200, json={"error": {
+                    "error_code": 8000, "error_detail": PRIVATE_MARKER,
+                }})
+            return fixture.respond(request)
+
+        result = await crm_metrika_discover.discover(
+            settings(), date(2026, 12, 4), transport=httpx.MockTransport(responder),
+        )
+        self.assertIn("Ads.get: ошибка API 8000", result["failures"]["demo/demo-cab"])
+        self.assertNotIn(PRIVATE_MARKER, json.dumps(result))
+
     async def test_metrika_discovery_resumes_completed_scopes_and_retries_only_pending_scopes(self):
         cfg = fixture_config()
         original = settings(cfg)

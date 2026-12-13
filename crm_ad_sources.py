@@ -31,6 +31,7 @@ _AD_PARAMS = {
     "FieldNames": ["Id", "CampaignId"],
     "TextAdFieldNames": ["Href"], "ResponsiveAdFieldNames": ["Href"],
 }
+ADS_CAMPAIGN_LIMIT = 10
 _STATES = {"ON", "OFF", "SUSPENDED", "ENDED", "ARCHIVED", "CONVERTED", "UNKNOWN"}
 _CAMPAIGN_SCOPE = "ID кампании не входит в разрешённую область проекта или периода."
 
@@ -158,8 +159,8 @@ async def _ads_catalog(scope, items, transport):
                      max_wait=MAX_RETRY_SECONDS, attempt_timeout=15)
     url = f"{_DIRECT}/v501/ads"
     ids = sorted(campaigns)
-    for index in range(0, len(ids), 100):
-        batch = ids[index:index + 100]
+    for index in range(0, len(ids), ADS_CAMPAIGN_LIMIT):
+        batch = ids[index:index + ADS_CAMPAIGN_LIMIT]
         offset = 0
         async with _http_client(url, headers, operation="get", transport=transport, direct_campaigns=batch) as client:
             while True:
