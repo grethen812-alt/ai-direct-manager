@@ -13,6 +13,7 @@ import tempfile
 from collections import Counter
 from datetime import date
 from pathlib import Path
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import certifi
@@ -20,12 +21,12 @@ import httpx
 
 from crm_ad_sources import _scope_campaigns
 from crm_leads import (
-    CRMError, DECIMAL, LEADS, _day, automatic_source_channel, evidence_only_source,
-    parse_manifest, parsed_leads, rule_for_source, source_marker_channel, source_rule_index,
+    CRMError, DECIMAL, LEADS, MANIFEST, _day, automatic_source_channel, evidence_only_source,
+    parse_manifest, parsed_leads, review_ref, rule_for_source, source_marker_channel, source_rule_index,
     validate_source_dictionary,
 )
 from crm_sheets import (
-    Settings, _access_token, _read_private_config, _read_table, _roistat_visits, _unique_pairs,
+    Settings, _access_token, _read_private_config, _read_table, _roistat_visits, _unique_pairs, _values,
 )
 from phase1_readonly import _direct_headers, _metrika_report, _require_direct_cabinet
 from phase1_reports import MAX_RETRY_SECONDS, report_arguments
@@ -168,6 +169,61 @@ async def check_sheets(settings, args, *, transport=None, rows=None):
             "source_dictionary": source_dictionary}
 
 
+async def check_published(settings, *, transport=None, roistat_review=None):
+    config = settings.config
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    tls.load_verify_locations(cafile=certifi.where())
+    sheet = config["spreadsheet_id"]
+    a1 = f"manifest!A1:B{len(MANIFEST) + 1}"
+    async with httpx.AsyncClient(
+        transport=transport, timeout=15, trust_env=False, follow_redirects=False,
+        verify=tls, headers={"Accept-Encoding": "identity"},
+    ) as client:
+        token = await _access_token(client, settings)
+        headers = {"Authorization": f"Bearer {token}"}
+        [before] = await _values(client, sheet, headers, a1)
+        data, period, zone, _, count = parse_manifest(before, config["dictionary_version"])
+        rows = await _read_table(client, sheet, headers, "leads", LEADS, count)
+        [after] = await _values(client, sheet, headers, a1)
+        if before != after:
+            raise CRMError("Опубликованный срез изменился во время проверки.")
+    args = SimpleNamespace(rows=count, **{key: data[key] for key in
+                           ("snapshot_id", "exported_at", "timezone", "date_from", "date_to")})
+    result = await check_sheets(settings, args, rows=rows)
+    output = {"state": data["state"], "rows": count, "diagnostic": result["diagnostic"],
+              "source_dictionary": result["source_dictionary"]}
+    if roistat_review is not None:
+        if not roistat_review.is_absolute():
+            raise CRMError("Укажите абсолютный путь к закрытому файлу проб Roistat.")
+        cases = {}
+        leads = parsed_leads(config, rows, zone, period)
+        for lead_id, variants in leads.items():
+            if lead_id.startswith("\x00") or len(variants) != 1:
+                continue
+            project, day, _, row = next(iter(variants))
+            if (not project or config["stages"].get(row[3]) == config["test_category"]
+                    or not DECIMAL.fullmatch(row[6]) or not 0 < int(row[6]) < 2**63):
+                continue
+            case = {"visit_candidate": row[6], "created_day": day.isoformat(),
+                    "lead_ref": review_ref(settings.review_key, lead_id), "has_core_utm": all(row[8:11])}
+            candidates = cases.setdefault(project, {})
+            previous = candidates.get(row[6])
+            if previous is None or (case["has_core_utm"], case["created_day"]) > (
+                previous["has_core_utm"], previous["created_day"],
+            ):
+                candidates[row[6]] = case
+        samples = {
+            key: sorted(items.values(), key=lambda case: (case["has_core_utm"], case["created_day"]),
+                        reverse=True)[:3] for key, items in cases.items()
+        }
+        with os.fdopen(os.open(roistat_review, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600),
+                       "w", encoding="utf-8") as file:
+            json.dump(samples, file, ensure_ascii=False, indent=2)
+            file.write("\n")
+        output["roistat_candidates"] = {key: len(rows) for key, rows in samples.items()}
+    return output
+
+
 def source_review(leads, test_stages):
     sources, details, diagnostics = Counter(), Counter(), Counter()
     confirmation, pending = Counter(), Counter()
@@ -288,6 +344,8 @@ def main():
     commands = parser.add_subparsers(dest="command", required=True)
     direct = commands.add_parser("direct")
     direct.add_argument("--expected", type=int, default=7)
+    published = commands.add_parser("published")
+    published.add_argument("--roistat-review", type=Path)
     sheets = commands.add_parser("sheets")
     sheets.add_argument("--rows", type=int, required=True)
     sheets.add_argument("--review-file", type=Path)
@@ -316,6 +374,8 @@ def main():
             result = asyncio.run(check_direct(Registry.from_env(os.environ), args.expected))
         elif args.command == "sheets":
             result = asyncio.run(check_sheets(Settings.from_env(os.environ), args))
+        elif args.command == "published":
+            result = asyncio.run(check_published(Settings.from_env(os.environ), roistat_review=args.roistat_review))
         elif args.command == "services":
             result = asyncio.run(check_services(Settings.from_env(os.environ), args.project, args.day))
         elif args.command == "review-sources":

@@ -19,6 +19,7 @@ from mcp.shared.memory import create_connected_server_and_client_session
 
 import crm_sheets
 import crm_preflight
+import crm_metrika_discover
 from crm_ad_sources import _utm_targets
 from crm_leads import CRMError, LEADS, parse_manifest, review_ref, validate_config
 from phase1_routing import Counter, Registry, Scope
@@ -208,6 +209,61 @@ class Fixture:
 
 
 class CRMTest(unittest.IsolatedAsyncioTestCase):
+    async def test_published_preflight_checks_stability_and_keeps_roistat_samples_private(self):
+        fixture = Fixture()
+        transport = httpx.MockTransport(fixture.respond)
+        with tempfile.TemporaryDirectory() as directory:
+            samples = Path(directory) / "roistat.json"
+            result = await crm_preflight.check_published(settings(), transport=transport, roistat_review=samples)
+            self.assertEqual(result["state"], "published")
+            self.assertEqual(result["rows"], len(fixture.rows))
+            self.assertEqual(result["roistat_candidates"], {"demo": 1})
+            selected = json.loads(samples.read_text())["demo"][0]
+            self.assertEqual(selected["visit_candidate"], "12345")
+            self.assertNotIn("lead-c", samples.read_text())
+            self.assertEqual(samples.stat().st_mode & 0o777, 0o600)
+            self.assertNotIn("12345", json.dumps(result))
+        unstable = Fixture()
+        unstable.change = True
+        with self.assertRaises(CRMError):
+            await crm_preflight.check_published(settings(), transport=httpx.MockTransport(unstable.respond))
+
+    async def test_metrika_discovery_uses_allowed_campaigns_and_drops_url_parameters(self):
+        paths = []
+
+        def responder(request):
+            self.assertEqual(request.method, "POST")
+            body = json.loads(request.content)
+            self.assertEqual(body["method"], "get")
+            path = request.url.path
+            paths.append(path)
+            if path.endswith("/clients"):
+                return httpx.Response(200, json={"result": {"Clients": [{"ClientId": 501}]}})
+            if path.endswith("/campaigns"):
+                self.assertEqual(body["params"]["SelectionCriteria"], {"Ids": [101, 102]})
+                self.assertEqual(body["params"]["UnifiedCampaignFieldNames"], ["CounterIds"])
+                return httpx.Response(200, json={"result": {"Campaigns": [
+                    {"Id": 101, "State": "ON", "Type": "UNIFIED_CAMPAIGN",
+                     "UnifiedCampaign": {"CounterIds": {"Items": [202]}}},
+                    {"Id": 102, "State": "ARCHIVED", "Type": "TEXT_CAMPAIGN"},
+                ]}})
+            self.assertEqual(body["params"]["SelectionCriteria"], {"CampaignIds": [101, 102]})
+            return httpx.Response(200, json={"result": {"Ads": [
+                {"Id": 201, "CampaignId": 101, "TextAd": {"Href": "https://example.test/landing?token=redact"}},
+                {"Id": 203, "CampaignId": 102, "TextAd": {"Href": "https://example.test/{dynamic}"}},
+            ]}})
+
+        result = await crm_metrika_discover.discover(
+            settings(), date(2026, 12, 4), transport=httpx.MockTransport(responder),
+        )
+        self.assertEqual(result["state"], "review_required")
+        self.assertEqual(result["summary"]["demo"]["with_counter_and_landing"], 1)
+        self.assertEqual(result["summary"]["demo"]["without_landing"], 1)
+        self.assertEqual(result["candidates"]["demo"][0]["entry_pages"],
+                         [{"domain": "example.test", "path": "/landing"}])
+        self.assertNotIn("redact", json.dumps(result))
+        self.assertEqual(paths, ["/json/v5/clients", "/json/v501/campaigns", "/json/v501/ads"])
+
     def test_source_review_counts_unique_nontest_leads_and_flags_conflicts(self):
         blank = ("demo", date(2026, 12, 4), "unknown")
 
