@@ -9,6 +9,7 @@ import ssl
 import stat
 import sys
 from dataclasses import dataclass, field
+from datetime import datetime, time
 from pathlib import Path
 
 import certifi
@@ -25,6 +26,7 @@ from phase1_routing import PROFILE_ENV, REGISTRY_ENV, Registry
 _CONFIG_ENV = "YD_CRM_CONFIG_FILE"
 _OAUTH_URL = "https://oauth2.googleapis.com/token"
 _SHEETS_URL = "https://sheets.googleapis.com/v4/spreadsheets"
+_ROISTAT_URL = "https://cloud.roistat.com/api/v1/project/analytics/data"
 _READONLY_SCOPE = "https://www.googleapis.com/auth/spreadsheets.readonly"
 _MAX_HTTP_BYTES = 2 * 1024 * 1024
 _MAX_OUTPUT_BYTES = 128 * 1024
@@ -73,6 +75,7 @@ class Settings:
     refresh_token: str = field(repr=False)
     review_key: str = field(repr=False)
     registry: Registry | None = field(default=None, repr=False)
+    roistat_tokens: dict = field(default_factory=dict, repr=False)
 
     @classmethod
     def from_env(cls, env):
@@ -95,7 +98,12 @@ class Settings:
             if not re.fullmatch(r"[a-fA-F0-9]{64}", review_key):
                 raise ValueError
             registry = Registry.from_env(env) if PROFILE_ENV in env or REGISTRY_ENV in env else None
-            return cls(config, *credentials, review_key, registry)
+            tokens = {
+                project: env[route["token_env"]] for project, route in config.get("roistat_projects", {}).items()
+            }
+            if any(not re.fullmatch(r"[!-~]{1,2048}", token) for token in tokens.values()):
+                raise ValueError
+            return cls(config, *credentials, review_key, registry, tokens)
         except (AttributeError, OSError, KeyError, ValueError, RecursionError):
             raise CRMError("Проверьте закрытую конфигурацию CRM и переменные Google OAuth.") from None
 
@@ -116,6 +124,48 @@ async def _json_request(client, method, url, **kwargs):
     except (ValueError, RecursionError):
         raise CRMError("Google API вернул неожиданный формат CRM.") from None
     return data
+
+
+async def _roistat_visits(settings, project, start, end, zone, transport):
+    route = settings.config.get("roistat_projects", {}).get(project)
+    if route is None:
+        return {"status": "not_configured"}
+    period = {
+        "from": datetime.combine(start, time.min, zone).strftime("%Y-%m-%dT%H:%M:%S%z"),
+        "to": datetime.combine(end, time(23, 59, 59), zone).strftime("%Y-%m-%dT%H:%M:%S%z"),
+    }
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    tls.load_verify_locations(cafile=certifi.where())
+    try:
+        async with httpx.AsyncClient(
+            transport=transport, timeout=10, trust_env=False, follow_redirects=False, verify=tls,
+        ) as client:
+            data = await asyncio.wait_for(_json_request(
+                client, "POST", _ROISTAT_URL, params={"project": route["project_id"]},
+                headers={"Api-key": settings.roistat_tokens[project]},
+                json={"dimensions": ["marker_level_1"], "metrics": ["visits"], "period": period},
+            ), timeout=12)
+        if data.get("status") != "success" or len(data["data"]) != 1:
+            raise ValueError
+        report = data["data"][0]
+        for field, boundary in (("dateFrom", "from"), ("dateTo", "to")):
+            if datetime.fromisoformat(report[field]) != datetime.fromisoformat(period[boundary]):
+                raise ValueError
+        metrics = report["mean"]["metrics"]
+        if len(metrics) != 1 or metrics[0]["metric_name"] != "visits":
+            raise ValueError
+        value = metrics[0]["value"]
+        if type(value) is int and 0 <= value <= 2**63 - 1:
+            visits = value
+        elif isinstance(value, str) and re.fullmatch(r"[0-9]{1,19}", value):
+            visits = int(value)
+            if visits > 2**63 - 1:
+                raise ValueError
+        else:
+            raise ValueError
+    except (asyncio.TimeoutError, httpx.RequestError, KeyError, TypeError, AttributeError, ValueError):
+        return {"status": "unavailable"}
+    return {"status": "available", "scope": "roistat_project", "visits": visits}
 
 
 async def _access_token(client, settings):
@@ -220,6 +270,7 @@ async def _report(settings, args, transport):
     report = lead_report(cfg, manifest, leads, sources, settings.review_key, project=args["project"],
                          date_from=args["date_from"], date_to=args["date_to"],
                          review_offset=args.get("review_offset", 0))
+    report["roistat"] = await _roistat_visits(settings, args["project"], start, end, zone, transport)
     result = json.dumps(report, ensure_ascii=False, allow_nan=False)
     if len(result.encode("utf-8")) > _MAX_OUTPUT_BYTES:
         raise CRMError("Отчёт CRM превышает допустимый объём. Сузьте период.")

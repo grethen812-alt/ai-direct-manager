@@ -74,6 +74,10 @@ _CAMPAIGN["properties"].update(
 )
 _CAMPAIGN["dependentRequired"] = {"metrika_scope": ["metrika_timezone"]}
 _CONFIG_SCHEMA["properties"]["visit_lookback_days"] = {"type": "integer", "minimum": 1, "maximum": 30}
+_CONFIG_SCHEMA["properties"]["roistat_projects"] = _mapping(_object(
+    project_id=_ID,
+    token_env={"type": "string", "pattern": r"^YD_CRM_ROISTAT_SECRET_[A-Z0-9_]{1,60}\Z"},
+))
 _CONFIG = Draft202012Validator(_CONFIG_SCHEMA)
 
 
@@ -91,9 +95,13 @@ def validate_config(config):
         raise CRMError(_FORMAT)
     rules = {(rule["source"], rule["detail"]) for rule in config["source_rules"]}
     campaigns = {(item["project"], item["account"], item["campaign_id"]) for item in config["campaigns"]}
+    roistat_projects = config.get("roistat_projects", {})
+    roistat_ids = {item["project_id"] for item in roistat_projects.values()}
     if (
         len(rules) != len(config["source_rules"]) or len(campaigns) != len(config["campaigns"])
         or any(project not in config["projects"].values() for project, _, _ in campaigns)
+        or not roistat_projects.keys() <= set(config["projects"].values())
+        or len(roistat_ids) != len(roistat_projects)
     ):
         raise CRMError(_FORMAT)
     for item in config["campaigns"]:

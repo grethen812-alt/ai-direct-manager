@@ -8,6 +8,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
 from urllib.parse import parse_qs
 
@@ -303,6 +304,7 @@ class CRMTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["coverage"]["invalid_lead_id_rows"], 2)
         self.assertTrue(report["coverage"]["deduplication_uncertain"])
         self.assertEqual(report["attribution"]["confirmed_methods"]["client_id"], 0)
+        self.assertNotIn("9.876543E+19", result.content[0].text)
 
     async def test_campaign_selection_uses_fresh_states_and_same_period_and_ids_for_cpl(self):
         fixture = Fixture()
@@ -370,7 +372,69 @@ class CRMTest(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(attribution["campaign_selection"]["quality"])
         self.assertEqual(attribution["campaigns"], [])
         self.assertEqual(fixture.cost_requests, [])
-        self.assertNotIn("9.876543E+19", result.content[0].text)
+
+    async def test_roistat_project_totals_stay_separate_and_private(self):
+        fixture = Fixture()
+        config = fixture_config()
+        config["roistat_projects"] = {
+            "demo": {"project_id": "907", "token_env": "YD_CRM_ROISTAT_SECRET_DEMO"},
+        }
+        cfg = replace(settings(validate_config(config)), roistat_tokens={"demo": "fixture-roistat"})
+        calls = []
+
+        def responder(request):
+            if request.url.host != "cloud.roistat.com":
+                return fixture.respond(request)
+            calls.append(request)
+            self.assertEqual(request.method, "POST")
+            self.assertEqual(request.url.params.get_list("project"), ["907"])
+            self.assertEqual(request.url.path, "/api/v1/project/analytics/data")
+            self.assertEqual(request.headers["Api-key"], "fixture-roistat")
+            self.assertEqual(json.loads(request.content), {
+                "dimensions": ["marker_level_1"], "metrics": ["visits"],
+                "period": {"from": "2026-12-01T00:00:00+0300", "to": "2026-12-10T23:59:59+0300"},
+            })
+            return httpx.Response(200, json={"status": "success", "data": [{
+                "dateFrom": "2026-11-30T21:00:00+0000",
+                "dateTo": "2026-12-10T20:59:59+0000",
+                "mean": {"metrics": [{"metric_name": "visits", "value": "42"}]},
+                "items": [{"unrequested": PRIVATE_MARKER}],
+            }]})
+
+        transport = httpx.MockTransport(responder)
+        raw = await crm_sheets._report(cfg, ARGS, transport)
+        results = json.loads(raw)
+        self.assertEqual(results["roistat"], {"status": "available", "scope": "roistat_project", "visits": 42})
+        self.assertEqual(results["quality"]["gross_leads"], 7)
+        self.assertEqual(len(calls), 1)
+        for value in (PRIVATE_MARKER, "fixture-roistat", '"907"'):
+            self.assertNotIn(value, raw)
+        result = json.loads(await crm_sheets._report(cfg, {**ARGS, "project": "other"}, transport))
+        self.assertEqual(result["roistat"], {"status": "not_configured"})
+        self.assertEqual(len(calls), 1)
+
+    async def test_metrika_preflight_uses_campaign_and_landing_restrictions(self):
+        def responder(request):
+            self.assertEqual(request.method, "GET")
+            self.assertEqual(request.url.host, "api-metrika.yandex.net")
+            self.assertEqual(request.url.params["id"], "202")
+            self.assertEqual(request.url.params["metrics"], "ym:s:visits")
+            filters = request.url.params["filters"]
+            for value in ("lastDirectClickOrder==101", "lastDirectClickOrder==102",
+                          "startURLDomain=='example.test'", "startURLPath=='/landing'"):
+                self.assertIn(value, filters)
+            return httpx.Response(200, json={
+                "data": [{"metrics": [9]}], "total_rows": 1, "sampled": False, "contains_sensitive_data": False,
+            })
+
+        service_checks = await crm_preflight.check_services(
+            settings(), ["demo", "missing"], date(2026, 12, 4), transport=httpx.MockTransport(responder),
+        )
+        self.assertEqual(service_checks["demo"], {
+            "crm": "configured", "direct_campaigns": 2, "metrika_campaigns": 2,
+            "metrika_scopes": 1, "metrika_verified": 1, "roistat": "not_configured",
+        })
+        self.assertEqual(service_checks["missing"], {"crm": "not_configured"})
 
     async def test_date_only_export_is_preserved_in_report(self):
         fixture = Fixture()

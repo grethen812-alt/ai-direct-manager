@@ -8,14 +8,18 @@ import os
 import ssl
 import sys
 from collections import Counter
+from datetime import date
+from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import certifi
 import httpx
 
-from crm_leads import CRMError, LEADS, parse_manifest, parsed_leads
-from crm_sheets import Settings, _access_token, _read_table
-from phase1_readonly import _direct_headers, _require_direct_cabinet
-from phase1_reports import MAX_RETRY_SECONDS
+from crm_ad_sources import _scope_campaigns
+from crm_leads import CRMError, LEADS, _day, parse_manifest, parsed_leads
+from crm_sheets import Settings, _access_token, _read_table, _roistat_visits
+from phase1_readonly import _direct_headers, _metrika_report, _require_direct_cabinet
+from phase1_reports import MAX_RETRY_SECONDS, report_arguments
 from phase1_routing import Registry
 
 
@@ -55,17 +59,83 @@ async def check_sheets(settings, args, *, transport=None):
         rows = await _read_table(client, settings.config["spreadsheet_id"], headers, "leads", LEADS, count)
     groups = parsed_leads(settings.config, rows, zone, period)
     diagnostic = Counter()
+    projects, stages, sources = Counter(), Counter(), Counter()
     for key, variants in groups.items():
         diagnostic["invalid_lead_id_rows"] += key.startswith("\x00")
         diagnostic["conflicting_leads"] += len(variants) > 1
-        for project, _, _, row in variants:
+        for project, _, channel, row in variants:
             diagnostic["invalid_client_id_variants"] += row[7] is None
             diagnostic["unmapped_project_variants"] += project is None
             diagnostic["no_project_variants"] += project == ""
             diagnostic["unmapped_stage_variants"] += row[3] not in settings.config["stages"] and row[3] not in settings.config["archived_stages"]
+            diagnostic["unknown_source_variants"] += channel == "unknown"
             diagnostic["partial_core_utm_variants"] += any(row[8:]) and not all(row[8:11])
+            if project is None:
+                projects[row[2]] += 1
+            if row[3] not in settings.config["stages"] and row[3] not in settings.config["archived_stages"]:
+                stages[row[3]] += 1
+            if channel == "unknown":
+                sources[row[4], row[5]] += 1
     diagnostic["exact_duplicate_rows"] = len(rows) - sum(map(len, groups.values()))
+    review_file = getattr(args, "review_file", None)
+    if review_file:
+        if not review_file.is_absolute():
+            raise CRMError("Укажите абсолютный путь к локальному файлу сверки.")
+        data = {
+            "projects": [{"value": value, "variants": count} for value, count in projects.most_common()],
+            "stages": [{"value": value, "variants": count} for value, count in stages.most_common()],
+            "sources": [{"source": pair[0], "detail": pair[1], "variants": count}
+                        for pair, count in sources.most_common()],
+        }
+        with os.fdopen(os.open(review_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600),
+                       "w", encoding="utf-8") as file:
+            json.dump(data, file, ensure_ascii=False, indent=2)
+            file.write("\n")
     return {"rows": len(rows), "diagnostic": dict(diagnostic), "manifest": row_manifest}
+
+
+async def check_services(settings, projects, day, *, transport=None):
+    results = {}
+    configured_projects = set(settings.config["projects"].values())
+    for project in projects:
+        if project not in configured_projects:
+            results[project] = {"crm": "not_configured"}
+            continue
+        routes, expected = {}, 0
+        if settings.registry is not None:
+            try:
+                groups = _scope_campaigns(settings.config, settings.registry, project, day, day)
+            except ValueError:
+                results[project] = {"crm": "scope_unavailable"}
+                continue
+            for items in groups.values():
+                for item in items:
+                    expected += 1
+                    if "metrika_scope" in item:
+                        routes.setdefault(item["metrika_scope"], set()).add(int(item["campaign_id"]))
+        verified = 0
+        for name, ids in routes.items():
+            scope = settings.registry.scopes[name]
+            args = report_arguments({
+                "date1": day.isoformat(), "date2": day.isoformat(), "metrics": ["ym:s:visits"],
+                "limit": 1, "campaign_ids": sorted(ids),
+            }, direct=False)
+            try:
+                for counter_id, counter in scope.counters.items():
+                    await asyncio.wait_for(_metrika_report(
+                        counter_id, {"Authorization": f"OAuth {counter.token}"}, transport,
+                        scope.scope_metrika({**args, "counter_id": counter_id}, counter),
+                    ), timeout=20)
+            except Exception:
+                continue
+            verified += 1
+        roistat = await _roistat_visits(settings, project, day, day, ZoneInfo("Europe/Moscow"), transport)
+        results[project] = {
+            "crm": "configured", "direct_campaigns": expected,
+            "metrika_campaigns": sum(map(len, routes.values())),
+            "metrika_scopes": len(routes), "metrika_verified": verified, "roistat": roistat["status"],
+        }
+    return results
 
 
 def main():
@@ -75,15 +145,21 @@ def main():
     direct.add_argument("--expected", type=int, default=7)
     sheets = commands.add_parser("sheets")
     sheets.add_argument("--rows", type=int, required=True)
+    sheets.add_argument("--review-file", type=Path)
     for name in ("snapshot-id", "exported-at", "timezone", "date-from", "date-to"):
         sheets.add_argument("--" + name, required=True)
+    services = commands.add_parser("services")
+    services.add_argument("--project", action="append", required=True)
+    services.add_argument("--day", type=_day, default=date.today())
     args = parser.parse_args()
     logging.disable(logging.CRITICAL)
     try:
         if args.command == "direct":
             result = asyncio.run(check_direct(Registry.from_env(os.environ), args.expected))
-        else:
+        elif args.command == "sheets":
             result = asyncio.run(check_sheets(Settings.from_env(os.environ), args))
+        else:
+            result = asyncio.run(check_services(Settings.from_env(os.environ), args.project, args.day))
     except CRMError as exc:
         print(str(exc), file=sys.stderr)
         raise SystemExit(1) from None
