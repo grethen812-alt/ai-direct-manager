@@ -10,6 +10,7 @@ import stat
 import sys
 from dataclasses import dataclass, field
 from datetime import datetime, time
+from hashlib import sha256
 from pathlib import Path
 
 import certifi
@@ -20,10 +21,15 @@ from mcp.server.stdio import stdio_server
 from mcp.types import CallToolResult, TextContent, Tool, ToolAnnotations
 
 from crm_ad_sources import AdSources, collect_ad_sources
-from crm_leads import CRMError, LEADS, MANIFEST, _day, check_header, lead_report, parse_manifest, parsed_leads, validate_config
+from crm_leads import (
+    CRMError, LEADS, MANIFEST, _day, check_header, lead_report, parse_manifest,
+    parsed_leads, validate_config, validate_source_dictionary,
+)
 from phase1_routing import PROFILE_ENV, REGISTRY_ENV, Registry
 
 _CONFIG_ENV = "YD_CRM_CONFIG_FILE"
+_SOURCE_DIRECTORY_ENV = "YD_CRM_SOURCE_DICTIONARY_DIR"
+_SOURCE_VERSION_PATTERN = r"[a-z][a-z0-9_-]{0,63}"
 _OAUTH_URL = "https://oauth2.googleapis.com/token"
 _SHEETS_URL = "https://sheets.googleapis.com/v4/spreadsheets"
 _ROISTAT_URL = "https://cloud.roistat.com/api/v1/project/analytics/data"
@@ -43,6 +49,7 @@ _TOOL = Tool(
             "date_from": {"type": "string", "maxLength": 10},
             "date_to": {"type": "string", "maxLength": 10},
             "review_offset": {"type": "integer", "minimum": 0, "maximum": 50_000},
+            "source_dictionary_version": {"type": "string", "pattern": "^" + _SOURCE_VERSION_PATTERN + "$"},
             "campaign_mode": {
                 "type": "string", "enum": ["active", "all"],
                 "description": "Use current ON campaigns (default), or all permitted project campaigns.",
@@ -67,6 +74,17 @@ def _unique_pairs(pairs):
     return values
 
 
+def _read_private_config(path, limit):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise ValueError
+        contents = file.read(limit + 1)
+        if len(contents) > limit:
+            raise ValueError
+        return contents
+
+
 @dataclass(frozen=True)
 class Settings:
     config: dict = field(repr=False)
@@ -76,6 +94,34 @@ class Settings:
     review_key: str = field(repr=False)
     registry: Registry | None = field(default=None, repr=False)
     roistat_tokens: dict = field(default_factory=dict, repr=False)
+    source_dictionary_dir: Path | None = field(default=None, repr=False)
+
+    def source_configuration(self, version=None):
+        if self.source_dictionary_dir is None:
+            if version is not None:
+                raise CRMError("Версионный справочник источников не настроен.")
+            return self.config, None, set()
+        try:
+            directory = self.source_dictionary_dir
+            info = directory.lstat()
+            if (not directory.is_absolute() or not stat.S_ISDIR(info.st_mode)
+                    or info.st_uid != os.geteuid() or info.st_mode & 0o077):
+                raise ValueError
+            if version is None:
+                version = _read_private_config(directory / "active", 80).decode("ascii").strip()
+            if not re.fullmatch(_SOURCE_VERSION_PATTERN, version):
+                raise ValueError
+            raw = _read_private_config(directory / (version + ".json"), _MAX_HTTP_BYTES)
+            data = validate_source_dictionary(json.loads(raw, object_pairs_hook=_unique_pairs))
+            if version != data["version"]:
+                raise ValueError
+        except (OSError, ValueError, RecursionError):
+            raise CRMError("Не удалось загрузить указанную версию справочника источников.") from None
+        config = {**self.config, "source_rules": data["source_rules"],
+                  "source_prefix_rules": data.get("source_prefix_rules", ()),
+                  "source_marker_policy": data.get("source_marker_policy")}
+        known = set(data["known_sources"]) | {rule["source"] for rule in data["source_rules"]}
+        return config, {"version": version, "sha256": sha256(raw).hexdigest()}, known
 
     @classmethod
     def from_env(cls, env):
@@ -83,14 +129,9 @@ class Settings:
             path = Path(env[_CONFIG_ENV])
             if not path.is_absolute():
                 raise ValueError
-            with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), encoding="utf-8") as file:
-                info = os.fstat(file.fileno())
-                if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
-                    raise ValueError
-                contents = file.read(_MAX_HTTP_BYTES + 1)
-                if len(contents) > _MAX_HTTP_BYTES:
-                    raise ValueError
-                config = validate_config(json.loads(contents, object_pairs_hook=_unique_pairs))
+            config = validate_config(json.loads(
+                _read_private_config(path, _MAX_HTTP_BYTES), object_pairs_hook=_unique_pairs,
+            ))
             credentials = [env[f"YD_CRM_GOOGLE_{field}"] for field in ("CLIENT_ID", "CLIENT_SECRET", "REFRESH_TOKEN")]
             if any(not re.fullmatch(r"[!-~]{1,2048}", value) for value in credentials):
                 raise ValueError
@@ -103,7 +144,8 @@ class Settings:
             }
             if any(not re.fullmatch(r"[!-~]{1,2048}", token) for token in tokens.values()):
                 raise ValueError
-            return cls(config, *credentials, review_key, registry, tokens)
+            source_directory = Path(env[_SOURCE_DIRECTORY_ENV]) if _SOURCE_DIRECTORY_ENV in env else None
+            return cls(config, *credentials, review_key, registry, tokens, source_directory)
         except (AttributeError, OSError, KeyError, ValueError, RecursionError):
             raise CRMError("Проверьте закрытую конфигурацию CRM и переменные Google OAuth.") from None
 
@@ -231,7 +273,7 @@ async def _read_table(client, spreadsheet_id, headers, sheet, columns, count):
 
 
 async def _report(settings, args, transport):
-    cfg = settings.config
+    cfg, source_dictionary, _ = settings.source_configuration(args.get("source_dictionary_version"))
     start, end = _day(args["date_from"]), _day(args["date_to"])
     ids = args.get("campaign_ids")
     mode = "explicit" if ids is not None else args.get("campaign_mode", "active")
@@ -270,6 +312,8 @@ async def _report(settings, args, transport):
     report = lead_report(cfg, manifest, leads, sources, settings.review_key, project=args["project"],
                          date_from=args["date_from"], date_to=args["date_to"],
                          review_offset=args.get("review_offset", 0))
+    if source_dictionary is not None:
+        report["source_dictionary"] = source_dictionary
     report["roistat"] = await _roistat_visits(settings, args["project"], start, end, zone, transport)
     result = json.dumps(report, ensure_ascii=False, allow_nan=False)
     if len(result.encode("utf-8")) > _MAX_OUTPUT_BYTES:

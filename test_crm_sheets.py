@@ -307,6 +307,62 @@ class CRMTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(report["attribution"]["without_confirmed_campaign"]["advertising"]["gross_leads"], 1)
         self.assertEqual(report["attribution"]["campaign_selection"]["quality"]["gross_leads"], 1)
 
+    async def test_source_dictionary_reloads_and_historical_version_remains_available(self):
+        fixture = Fixture()
+        fixture.rows = [
+            lead("linked", "QUAL-1", source="Local event", detail="", utm=UTM_FIRST),
+            lead("unlinked", source="Local event", detail="", utm=("yandex", "cpc")),
+            lead("new", source="New source", detail=""),
+        ]
+        transport = httpx.MockTransport(fixture.respond)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "input.json"
+            store = root / "versions"
+
+            def activate(version, kind):
+                source.write_text(json.dumps({
+                    "version": version,
+                    "known_sources": ["Local event"],
+                    "source_marker_policy": "confirmed-markers-v1",
+                    "source_rules": [{"source": "Local event", "detail": "", "channel": "unknown", "source_kind": kind}],
+                    "source_prefix_rules": [{"prefix": "local", "channel": "advertising"}],
+                }))
+                source.chmod(0o600)
+                crm_preflight.install_dictionary(source, store)
+
+            activate("sources-v1", "event")
+            cfg = replace(settings(), source_dictionary_dir=store)
+            first = json.loads(await crm_sheets._report(cfg, ARGS, transport))
+            activate("sources-v2", "mailing")
+            second = json.loads(await crm_sheets._report(cfg, ARGS, transport))
+            historical = json.loads(await crm_sheets._report(
+                cfg, {**ARGS, "source_dictionary_version": "sources-v1"}, transport,
+            ))
+            with self.assertRaises(CRMError):
+                activate("sources-v1", "different")
+            with self.assertRaises(CRMError):
+                cfg.source_configuration("../sources-v1")
+            from argparse import Namespace
+            review_file = root / "review.json"
+            preflight = await crm_preflight.check_sheets(cfg, Namespace(
+                snapshot_id="fixture-snapshot", exported_at="2026-12-11",
+                timezone="Europe/Moscow", rows=len(fixture.rows), review_file=review_file,
+                date_from=ARGS["date_from"], date_to=ARGS["date_to"],
+            ), transport=transport)
+            self.assertEqual(json.loads(review_file.read_text())["new_sources"], [
+                {"value": "New source", "leads": 1},
+            ])
+        self.assertEqual(first["source_dictionary"]["version"], "sources-v1")
+        self.assertEqual(first["source_dictionary"], historical["source_dictionary"])
+        self.assertEqual(first["crm_source_kinds"], historical["crm_source_kinds"])
+        self.assertEqual(second["crm_source_kinds"]["mailing"]["gross_leads"], 2)
+        self.assertEqual(second["crm_source_kinds"]["mailing"]["confirmed_advertising_leads"], 1)
+        self.assertEqual(second["channels"]["advertising"]["gross_leads"], 1)
+        self.assertEqual(second["channels"]["unknown"]["gross_leads"], 2)
+        self.assertEqual(preflight["diagnostic"]["new_sources"], 1)
+        self.assertEqual(preflight["diagnostic"]["unique_nontest_leads"], 3)
+
     async def test_missing_evidence_and_conflicts_do_not_fabricate_attribution(self):
         fixture = Fixture()
         fixture.rows.append(lead("lead-z", utm=("yandex", "cpc", "unmatched-campaign", "fixture-ad")))

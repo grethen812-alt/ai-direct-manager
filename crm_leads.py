@@ -69,10 +69,13 @@ _CONFIG_SCHEMA = _object(
     trash_category=_ALIAS,
     source_rules=_array(_object(
         source=_TEXT, detail={"type": "string", "maxLength": 128},
-        channel={"enum": list(CHANNELS[:2])},
+        channel={"enum": list(CHANNELS)},
     )),
     campaigns=_array(_object(project=_ALIAS, account=_ALIAS, campaign_id=_ID, ad_ids=_array(_ID))),
 )
+_CONFIG_SCHEMA["properties"]["source_rules"]["items"]["properties"]["source_kind"] = {
+    **_ALIAS,
+}
 _CAMPAIGN = _CONFIG_SCHEMA["properties"]["campaigns"]["items"]
 _CAMPAIGN["properties"].update(
     direct_scope=_ALIAS, metrika_scope=_ALIAS,
@@ -86,6 +89,35 @@ _CONFIG_SCHEMA["properties"]["roistat_projects"] = _mapping(_object(
     token_env={"type": "string", "pattern": r"^YD_CRM_ROISTAT_SECRET_[A-Z0-9_]{1,60}\Z"},
 ))
 _CONFIG = Draft202012Validator(_CONFIG_SCHEMA)
+_SOURCE_DICTIONARY_SCHEMA = _object(
+    version=_ALIAS,
+    known_sources=_array({"type": "string", "minLength": 1, "maxLength": 512}),
+    source_rules=_CONFIG_SCHEMA["properties"]["source_rules"],
+)
+_SOURCE_DICTIONARY_SCHEMA["properties"]["source_marker_policy"] = _CONFIG_SCHEMA["properties"]["source_marker_policy"]
+_SOURCE_DICTIONARY_SCHEMA["properties"]["source_prefix_rules"] = _array(_object(
+    prefix=_TEXT, channel={"enum": list(CHANNELS)},
+))
+_SOURCE_DICTIONARY_SCHEMA["properties"]["source_prefix_rules"]["items"]["properties"]["source_kind"] = _ALIAS
+_SOURCE_DICTIONARY = Draft202012Validator(_SOURCE_DICTIONARY_SCHEMA)
+
+
+def validate_source_dictionary(data):
+    if not _SOURCE_DICTIONARY.is_valid(data) or not valid_source_rules(data["source_rules"]):
+        raise CRMError("Проверьте схему справочника источников и уникальность правил.")
+    prefixes = data.get("source_prefix_rules", ())
+    names = {rule["prefix"].casefold().strip() for rule in prefixes}
+    if ("" in names or len(names) != len(prefixes)
+            or any("source_kind" in rule and rule["channel"] != "unknown" for rule in prefixes)):
+        raise CRMError("Проверьте префиксы и каналы в справочнике источников.")
+    return data
+
+
+def valid_source_rules(rules):
+    keys = {(rule["source"], rule["detail"]) for rule in rules}
+    return len(keys) == len(rules) and all(
+        "source_kind" not in rule or rule["channel"] == "unknown" for rule in rules
+    )
 
 
 def validate_config(config):
@@ -100,12 +132,11 @@ def validate_config(config):
         or any(stage not in stages or stages[stage] in disqualifying for stage in config["qualified_stages"])
     ):
         raise CRMError(_FORMAT)
-    rules = {(rule["source"], rule["detail"]) for rule in config["source_rules"]}
     campaigns = {(item["project"], item["account"], item["campaign_id"]) for item in config["campaigns"]}
     roistat_projects = config.get("roistat_projects", {})
     roistat_ids = {item["project_id"] for item in roistat_projects.values()}
     if (
-        len(rules) != len(config["source_rules"]) or len(campaigns) != len(config["campaigns"])
+        not valid_source_rules(config["source_rules"]) or len(campaigns) != len(config["campaigns"])
         or any(project not in config["projects"].values() for project, _, _ in campaigns)
         or not roistat_projects.keys() <= set(config["projects"].values())
         or len(roistat_ids) != len(roistat_projects)
@@ -222,9 +253,24 @@ def evidence_only_source(value):
     return value in _EVIDENCE_ONLY or value.startswith(("chat2desk", "wazzup", "site_"))
 
 
+def source_rule_index(config):
+    exact = {(rule["source"], rule["detail"]): rule for rule in config["source_rules"]}
+    prefixes = [(rule["prefix"].strip().casefold(), rule) for rule in config.get("source_prefix_rules", ())]
+    return exact, sorted(prefixes, key=lambda pair: -len(pair[0]))
+
+
+def rule_for_source(rules, source, detail):
+    exact, prefixes = rules
+    rule = exact.get((source, detail), exact.get((source, "")))
+    if rule is not None:
+        return rule
+    source = source.casefold()
+    return next((rule for prefix, rule in prefixes if source.startswith(prefix)), {})
+
+
 def parsed_leads(config, raw_leads, zone, period):
     projects = config["projects"]
-    source_rules = {(rule["source"], rule["detail"]): rule["channel"] for rule in config["source_rules"]}
+    source_rules = source_rule_index(config)
     grouped = defaultdict(set)
     for sheet_row, raw in enumerate(raw_leads, 2):
         row = _row(raw, LEADS, tolerate_ids=True)
@@ -242,7 +288,7 @@ def parsed_leads(config, raw_leads, zone, period):
         if not period[0] <= day <= period[1]:
             raise CRMError(_SCOPE)
         alias = projects.get(project) if project else ""
-        channel = source_rules.get((source, detail), source_rules.get((source, "")))
+        channel = rule_for_source(source_rules, source, detail).get("channel")
         if channel is None:
             channel = automatic_source_channel(row)[0] if config.get("source_marker_policy") else "unknown"
         grouped[lead_id].add((alias, day, channel, row))
@@ -306,6 +352,8 @@ def lead_report(config, manifest_data, leads, sources, review_key, *, project, d
         raise CRMError(_SCOPE)
     totals = Counter()
     channel_counts = {channel: Counter() for channel in CHANNELS}
+    source_rules = source_rule_index(config)
+    source_kinds = defaultdict(Counter)
     campaign_counts = defaultdict(Counter)
     ad_counts = defaultdict(Counter)
     selected_totals = Counter()
@@ -364,6 +412,10 @@ def lead_report(config, manifest_data, leads, sources, review_key, *, project, d
             nonpaid_link_conflicts += 1
         _increment(totals, category, stage, config)
         _increment(channel_counts[channel], category, stage, config)
+        kind = rule_for_source(source_rules, row[4], row[5]).get("source_kind")
+        if kind is not None:
+            _increment(source_kinds[kind], category, stage, config)
+            source_kinds[kind]["confirmed_advertising_leads"] += target is not None
         match_counts[match] += 1
         if channel == "advertising" and target is None:
             campaign_residual += 1
@@ -433,6 +485,10 @@ def lead_report(config, manifest_data, leads, sources, review_key, *, project, d
             "unknown_stage": unclassified["unknown"], "archived_stage": unclassified["archived"],
         },
         "channels": {channel: _metrics(counts) for channel, counts in channel_counts.items()},
+        "crm_source_kinds": {
+            kind: {**_metrics(counts), "confirmed_advertising_leads": counts["confirmed_advertising_leads"]}
+            for kind, counts in source_kinds.items() if counts
+        },
         "attribution": {
             "statuses": {status: match_counts[status] for status in ATTRIBUTION},
             "confirmed_methods": {method: matched_methods[method] for method in ("utm", "client_id", "roistat")},

@@ -7,7 +7,9 @@ import logging
 import os
 import re
 import ssl
+import stat
 import sys
+import tempfile
 from collections import Counter
 from datetime import date
 from pathlib import Path
@@ -19,9 +21,12 @@ import httpx
 from crm_ad_sources import _scope_campaigns
 from crm_leads import (
     CRMError, DECIMAL, LEADS, _day, automatic_source_channel, evidence_only_source,
-    parse_manifest, parsed_leads, source_marker_channel,
+    parse_manifest, parsed_leads, rule_for_source, source_marker_channel, source_rule_index,
+    validate_source_dictionary,
 )
-from crm_sheets import Settings, _access_token, _read_table, _roistat_visits
+from crm_sheets import (
+    Settings, _access_token, _read_private_config, _read_table, _roistat_visits, _unique_pairs,
+)
 from phase1_readonly import _direct_headers, _metrika_report, _require_direct_cabinet
 from phase1_reports import MAX_RETRY_SECONDS, report_arguments
 from phase1_routing import Registry
@@ -44,16 +49,46 @@ async def check_direct(registry, expected, *, transport=None):
             "passed": verified == len(accounts) == expected}
 
 
+def install_dictionary(source, directory):
+    if not directory.is_absolute():
+        raise CRMError("Укажите абсолютный путь к закрытому каталогу справочника.")
+    raw = _read_private_config(source, 2 * 1024 * 1024)
+    data = validate_source_dictionary(json.loads(raw, object_pairs_hook=_unique_pairs))
+    version = data["version"]
+    directory.mkdir(mode=0o700, exist_ok=True)
+    info = directory.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+        raise CRMError("Каталог справочника должен принадлежать владельцу и иметь права 0700.")
+    destination = directory / (version + ".json")
+    with tempfile.TemporaryDirectory(prefix=".staging-", dir=directory) as folder:
+        staged = Path(folder) / "dictionary.json"
+        with os.fdopen(os.open(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "wb") as file:
+            file.write(raw)
+        try:
+            os.link(staged, destination)
+        except FileExistsError:
+            if _read_private_config(destination, 2 * 1024 * 1024) != raw:
+                raise CRMError("Эта версия уже существует. Укажите новый номер версии.")
+        active = Path(folder) / "active"
+        with os.fdopen(os.open(active, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), "w", encoding="ascii") as file:
+            file.write(version + "\n")
+        active.replace(directory / "active")
+    return {"source_dictionary_version": version}
+
+
 async def check_sheets(settings, args, *, transport=None):
+    config, source_dictionary, known_sources = settings.source_configuration(
+        getattr(args, "source_dictionary_version", None)
+    )
     row_manifest = [
         ["snapshot_id", args.snapshot_id], ["schema_version", "1"], ["state", "preparing"],
         ["exported_at", args.exported_at], ["timezone", args.timezone],
         ["date_from", args.date_from], ["date_to", args.date_to],
-        ["dictionary_version", settings.config["dictionary_version"]], ["lead_rows", str(args.rows)],
+        ["dictionary_version", config["dictionary_version"]], ["lead_rows", str(args.rows)],
     ]
     # Validate the values as the reader will see them when the owner publishes the snapshot.
     reader_manifest = [[key, "published" if key == "state" else value] for key, value in row_manifest]
-    _, period, zone, _, count = parse_manifest(reader_manifest, settings.config["dictionary_version"])
+    _, period, zone, _, count = parse_manifest(reader_manifest, config["dictionary_version"])
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     tls.load_verify_locations(cafile=certifi.where())
     async with httpx.AsyncClient(
@@ -62,27 +97,44 @@ async def check_sheets(settings, args, *, transport=None):
     ) as client:
         token = await _access_token(client, settings)
         headers = {"Authorization": f"Bearer {token}"}
-        rows = await _read_table(client, settings.config["spreadsheet_id"], headers, "leads", LEADS, count)
-    groups = parsed_leads(settings.config, rows, zone, period)
+        rows = await _read_table(client, config["spreadsheet_id"], headers, "leads", LEADS, count)
+    groups = parsed_leads(config, rows, zone, period)
     diagnostic = Counter()
     projects, stages, sources = Counter(), Counter(), Counter()
+    source_kinds = Counter()
+    rules = source_rule_index(config)
+    observed_sources = Counter()
     for key, variants in groups.items():
         diagnostic["invalid_lead_id_rows"] += key.startswith("\x00")
         diagnostic["conflicting_leads"] += len(variants) > 1
+        if not key.startswith("\x00"):
+            tests = {config["stages"].get(row[3]) == config["test_category"]
+                     for _, _, _, row in variants}
+            diagnostic["unique_test_leads"] += tests == {True}
+            diagnostic["unique_nontest_leads"] += tests == {False}
+            diagnostic["conflicting_test_stage_leads"] += len(tests) > 1
+            if tests == {False}:
+                kinds = {rule_for_source(rules, row[4], row[5]).get("source_kind") for _, _, _, row in variants}
+                if len(kinds) == 1 and None not in kinds:
+                    source_kinds[next(iter(kinds))] += 1
+                observed_sources.update({row[4] for _, _, _, row in variants if row[4]})
         for project, _, channel, row in variants:
             diagnostic["invalid_client_id_variants"] += row[7] is None
             diagnostic["unmapped_project_variants"] += project is None
             diagnostic["no_project_variants"] += project == ""
-            diagnostic["unmapped_stage_variants"] += row[3] not in settings.config["stages"] and row[3] not in settings.config["archived_stages"]
+            diagnostic["unmapped_stage_variants"] += row[3] not in config["stages"] and row[3] not in config["archived_stages"]
             diagnostic["unknown_source_variants"] += channel == "unknown"
             diagnostic["partial_core_utm_variants"] += any(row[8:]) and not all(row[8:11])
             if project is None:
                 projects[row[2]] += 1
-            if row[3] not in settings.config["stages"] and row[3] not in settings.config["archived_stages"]:
+            if row[3] not in config["stages"] and row[3] not in config["archived_stages"]:
                 stages[row[3]] += 1
             if channel == "unknown":
                 sources[row[4], row[5]] += 1
     diagnostic["exact_duplicate_rows"] = len(rows) - sum(map(len, groups.values()))
+    new_sources = Counter({value: count for value, count in observed_sources.items() if value not in known_sources})
+    if source_dictionary is not None:
+        diagnostic["new_sources"] = len(new_sources)
     review_file = getattr(args, "review_file", None)
     if review_file:
         if not review_file.is_absolute():
@@ -92,7 +144,10 @@ async def check_sheets(settings, args, *, transport=None):
             "stages": [{"value": value, "variants": count} for value, count in stages.most_common()],
             "sources": [{"source": pair[0], "detail": pair[1], "variants": count}
                         for pair, count in sources.most_common()],
+            "observed_sources": [{"value": value, "leads": count} for value, count in observed_sources.most_common()],
         }
+        if source_dictionary is not None:
+            data["new_sources"] = [{"value": value, "leads": count} for value, count in new_sources.most_common()]
         with os.fdopen(os.open(review_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600),
                        "w", encoding="utf-8") as file:
             json.dump(data, file, ensure_ascii=False, indent=2)
@@ -105,7 +160,9 @@ async def check_sheets(settings, args, *, transport=None):
                        "w", encoding="utf-8") as file:
             for key, value in row_manifest:
                 file.write(f"{key}\t{value}\n")
-    return {"rows": len(rows), "diagnostic": dict(diagnostic), "manifest": row_manifest}
+    return {"rows": len(rows), "diagnostic": dict(diagnostic),
+            "crm_source_kinds": dict(source_kinds), "manifest": row_manifest,
+            "source_dictionary": source_dictionary}
 
 
 def source_review(leads, test_stages):
@@ -232,6 +289,7 @@ def main():
     sheets.add_argument("--rows", type=int, required=True)
     sheets.add_argument("--review-file", type=Path)
     sheets.add_argument("--manifest-file", type=Path)
+    sheets.add_argument("--source-dictionary-version")
     for name in ("snapshot-id", "exported-at", "timezone", "date-from", "date-to"):
         sheets.add_argument("--" + name, required=True)
     services = commands.add_parser("services")
@@ -245,6 +303,9 @@ def main():
     review.add_argument("--timezone", default="Europe/Moscow")
     review.add_argument("--test-stage", action="append", required=True)
     review.add_argument("--output", type=Path, required=True)
+    dictionary = commands.add_parser("activate-source-dictionary")
+    dictionary.add_argument("--file", type=Path, required=True)
+    dictionary.add_argument("--directory", type=Path, required=True)
     args = parser.parse_args()
     logging.disable(logging.CRITICAL)
     try:
@@ -254,8 +315,10 @@ def main():
             result = asyncio.run(check_sheets(Settings.from_env(os.environ), args))
         elif args.command == "services":
             result = asyncio.run(check_services(Settings.from_env(os.environ), args.project, args.day))
-        else:
+        elif args.command == "review-sources":
             result = asyncio.run(review_sources(args, os.environ))
+        else:
+            result = install_dictionary(args.file, args.directory)
     except CRMError as exc:
         print(str(exc), file=sys.stderr)
         raise SystemExit(1) from None
