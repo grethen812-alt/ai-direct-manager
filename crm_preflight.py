@@ -169,15 +169,33 @@ async def check_sheets(settings, args, *, transport=None, rows=None):
             "source_dictionary": source_dictionary}
 
 
-async def check_published(settings, *, transport=None, roistat_review=None):
+async def check_published(settings, *, transport=None, roistat_review=None, progress=None):
     config = settings.config
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     tls.load_verify_locations(cafile=certifi.where())
     sheet = config["spreadsheet_id"]
     a1 = f"manifest!A1:B{len(MANIFEST) + 1}"
+    last_label, attempt = "", 0
+
+    async def report_request(request):
+        nonlocal last_label, attempt
+        ranges = request.url.params.get_list("ranges")
+        if request.url.host == "oauth2.googleapis.com":
+            label = "Доступ по сохранённому Google OAuth"
+        elif a1 in ranges:
+            label = "Чтение manifest"
+        else:
+            spans = [f"{match[1]}–{match[2]}" for name in ranges
+                     if (match := re.fullmatch(r"leads!A(\d+):M(\d+)", name))]
+            label = "Чтение leads " + ", ".join(spans)
+        attempt = attempt + 1 if label == last_label else 1
+        last_label = label
+        progress(f"[CRM] {label}: попытка {attempt}")
+
     async with httpx.AsyncClient(
         transport=transport, timeout=15, trust_env=False, follow_redirects=False,
         verify=tls, headers={"Accept-Encoding": "identity"},
+        event_hooks={"request": [report_request]} if progress is not None else None,
     ) as client:
         token = await _access_token(client, settings)
         headers = {"Authorization": f"Bearer {token}"}
@@ -346,6 +364,8 @@ def main():
     direct.add_argument("--expected", type=int, default=7)
     published = commands.add_parser("published")
     published.add_argument("--roistat-review", type=Path)
+    published.add_argument("--progress", action="store_true")
+    published.add_argument("--deadline", type=int, default=180)
     sheets = commands.add_parser("sheets")
     sheets.add_argument("--rows", type=int, required=True)
     sheets.add_argument("--review-file", type=Path)
@@ -375,7 +395,17 @@ def main():
         elif args.command == "sheets":
             result = asyncio.run(check_sheets(Settings.from_env(os.environ), args))
         elif args.command == "published":
-            result = asyncio.run(check_published(Settings.from_env(os.environ), roistat_review=args.roistat_review))
+            if not 1 <= args.deadline <= 600:
+                raise CRMError("Укажите общий лимит проверки от 1 до 600 секунд.")
+            if args.progress:
+                print("[CRM] Начало проверки опубликованного среза.", flush=True)
+            progress = (lambda message: print(message, flush=True)) if args.progress else None
+            result = asyncio.run(asyncio.wait_for(
+                check_published(Settings.from_env(os.environ), roistat_review=args.roistat_review, progress=progress),
+                timeout=args.deadline,
+            ))
+            if args.progress:
+                print("[CRM] Проверка завершена.", flush=True)
         elif args.command == "services":
             result = asyncio.run(check_services(Settings.from_env(os.environ), args.project, args.day))
         elif args.command == "review-sources":
@@ -384,6 +414,9 @@ def main():
             result = install_dictionary(args.file, args.directory)
     except CRMError as exc:
         print(str(exc), file=sys.stderr)
+        raise SystemExit(1) from None
+    except asyncio.TimeoutError:
+        print("Превышен общий лимит проверки. Последний запрос указан в прогрессе.", file=sys.stderr)
         raise SystemExit(1) from None
     except Exception:
         print("Проверка источника CRM не завершена. Проверьте конфигурацию и доступ.", file=sys.stderr)

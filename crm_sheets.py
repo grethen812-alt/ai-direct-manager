@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import socket
 import ssl
 import stat
 import sys
@@ -38,6 +39,7 @@ _MAX_HTTP_BYTES = 2 * 1024 * 1024
 _MAX_OUTPUT_BYTES = 128 * 1024
 _PAGE_ROWS = 1000
 _DEADLINE = 90
+_GOOGLE_RETRY_DELAYS = (1, 2, 4)
 _TOOL = Tool(
     name="crm_lead_quality_report",
     description=("Read project lead quality and campaign metrics. Defaults to currently active campaigns. "
@@ -150,7 +152,7 @@ class Settings:
             raise CRMError("Проверьте закрытую конфигурацию CRM и переменные Google OAuth.") from None
 
 
-async def _json_request(client, method, url, **kwargs):
+async def _read_json_response(client, method, url, **kwargs):
     async with client.stream(method, url, **kwargs) as response:
         if response.status_code != 200:
             raise CRMError("Google API не предоставил данные CRM.")
@@ -166,6 +168,43 @@ async def _json_request(client, method, url, **kwargs):
     except (ValueError, RecursionError):
         raise CRMError("Google API вернул неожиданный формат CRM.") from None
     return data
+
+
+def _temporary_google_error(exc):
+    seen = set()
+    current = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if isinstance(current, ssl.SSLError):
+            return False
+        if isinstance(current, socket.gaierror):
+            return current.errno == socket.EAI_AGAIN
+        # Some HTTP transports preserve the SSL error only in their message.
+        if "certificate verify failed" in str(current).lower().replace("_", " "):
+            return False
+        current = current.__cause__ or current.__context__
+    return isinstance(exc, (asyncio.TimeoutError, httpx.TimeoutException, httpx.NetworkError,
+                            httpx.RemoteProtocolError))
+
+
+async def _json_request(client, method, url, **kwargs):
+    if method == "POST" and url == _OAUTH_URL:
+        service = "Google OAuth"
+    elif method == "GET" and url.startswith(_SHEETS_URL + "/"):
+        service = "Google Sheets"
+    else:
+        return await _read_json_response(client, method, url, **kwargs)
+    for attempt in range(len(_GOOGLE_RETRY_DELAYS) + 1):
+        try:
+            return await asyncio.wait_for(_read_json_response(
+                client, method, url, timeout=httpx.Timeout(15, connect=8), **kwargs,
+            ), timeout=15)
+        except (asyncio.TimeoutError, httpx.RequestError) as exc:
+            if attempt == len(_GOOGLE_RETRY_DELAYS) or not _temporary_google_error(exc):
+                raise CRMError(
+                    f"{service}: сбой сети ({type(exc).__name__}), попыток: {attempt + 1}."
+                ) from None
+            await asyncio.sleep(_GOOGLE_RETRY_DELAYS[attempt])
 
 
 async def _roistat_visits(settings, project, start, end, zone, transport):

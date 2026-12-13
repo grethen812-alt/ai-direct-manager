@@ -4,12 +4,14 @@ import asyncio
 import json
 import logging
 import re
+import ssl
 import sys
 import tempfile
 import unittest
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import AsyncMock, patch
 from urllib.parse import parse_qs
 
 import httpx
@@ -209,6 +211,51 @@ class Fixture:
 
 
 class CRMTest(unittest.IsolatedAsyncioTestCase):
+    async def test_published_retries_google_oauth_and_sheets_connect_timeouts(self):
+        fixture = Fixture()
+        failures = {"oauth2.googleapis.com", "sheets.googleapis.com"}
+
+        def responder(request):
+            if request.url.host in failures:
+                failures.remove(request.url.host)
+                raise httpx.ConnectTimeout("private-network-message", request=request)
+            return fixture.respond(request)
+
+        messages = []
+        with patch("crm_sheets.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            result = await crm_preflight.check_published(
+                settings(), transport=httpx.MockTransport(responder), progress=messages.append,
+            )
+        self.assertEqual(result["state"], "published")
+        self.assertEqual([call.args for call in sleep.await_args_list], [(1,), (1,)])
+        self.assertIn("[CRM] Доступ по сохранённому Google OAuth: попытка 2", messages)
+        self.assertIn("[CRM] Чтение manifest: попытка 2", messages)
+        self.assertNotIn("private-network-message", " ".join(messages))
+
+    async def test_google_retry_caps_attempts_and_skips_http_and_certificate_errors(self):
+        for failure, expected, message in (
+            ("timeout", 4, "ConnectTimeout"),
+            ("certificate", 1, "ConnectError"),
+            ("denied", 1, "Google API"),
+        ):
+            with self.subTest(failure=failure):
+                attempts = []
+
+                def responder(request):
+                    attempts.append(request)
+                    if failure == "denied":
+                        return httpx.Response(403, text="hidden-content")
+                    if failure == "certificate":
+                        raise httpx.ConnectError("hidden-content") from ssl.SSLCertVerificationError("fixture")
+                    raise httpx.ConnectTimeout("hidden-content")
+
+                async with httpx.AsyncClient(transport=httpx.MockTransport(responder)) as client:
+                    with patch("crm_sheets.asyncio.sleep", new_callable=AsyncMock):
+                        with self.assertRaisesRegex(CRMError, message) as error:
+                            await crm_sheets._access_token(client, settings())
+                self.assertEqual(len(attempts), expected)
+                self.assertNotIn("hidden-content", str(error.exception))
+
     async def test_published_preflight_checks_stability_and_keeps_roistat_samples_private(self):
         fixture = Fixture()
         transport = httpx.MockTransport(fixture.respond)
