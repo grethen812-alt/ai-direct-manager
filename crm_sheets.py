@@ -170,7 +170,7 @@ async def _read_json_response(client, method, url, **kwargs):
     return data
 
 
-def _temporary_google_error(exc):
+def _temporary_network_error(exc):
     seen = set()
     current = exc
     while current is not None and id(current) not in seen:
@@ -203,7 +203,7 @@ async def _json_request(client, method, url, **kwargs):
                 client, method, url, timeout=httpx.Timeout(15, connect=8), **kwargs,
             ), timeout=15)
         except (asyncio.TimeoutError, httpx.RequestError) as exc:
-            if attempt == len(_GOOGLE_RETRY_DELAYS) or not _temporary_google_error(exc):
+            if attempt == len(_GOOGLE_RETRY_DELAYS) or not _temporary_network_error(exc):
                 raise CRMError(
                     f"{service}: сбой сети ({type(exc).__name__}), попыток: {attempt + 1}."
                 ) from None

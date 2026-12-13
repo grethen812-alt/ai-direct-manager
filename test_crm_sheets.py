@@ -283,6 +283,7 @@ class CRMTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_metrika_discovery_uses_allowed_campaigns_and_drops_url_parameters(self):
         paths = []
+        progress = []
 
         def responder(request):
             self.assertEqual(request.method, "POST")
@@ -295,6 +296,8 @@ class CRMTest(unittest.IsolatedAsyncioTestCase):
             if path.endswith("/campaigns"):
                 self.assertEqual(body["params"]["SelectionCriteria"], {"Ids": [101, 102]})
                 self.assertEqual(body["params"]["UnifiedCampaignFieldNames"], ["CounterIds"])
+                if paths.count(path) == 1:
+                    raise httpx.ConnectTimeout("private-network-message") from ssl.SSLWantReadError("fixture")
                 return httpx.Response(200, json={"result": {"Campaigns": [
                     {"Id": 101, "State": "ON", "Type": "UNIFIED_CAMPAIGN",
                      "UnifiedCampaign": {"CounterIds": {"Items": [202]}}},
@@ -306,16 +309,38 @@ class CRMTest(unittest.IsolatedAsyncioTestCase):
                 {"Id": 203, "CampaignId": 102, "TextAd": {"Href": "https://example.test/{dynamic}"}},
             ]}})
 
-        result = await crm_metrika_discover.discover(
-            settings(), date(2026, 12, 4), transport=httpx.MockTransport(responder),
-        )
+        with patch("crm_metrika_discover.asyncio.sleep", new_callable=AsyncMock) as sleep:
+            result = await crm_metrika_discover.discover(
+                settings(), date(2026, 12, 4), transport=httpx.MockTransport(responder), progress=progress.append,
+            )
         self.assertEqual(result["state"], "review_required")
         self.assertEqual(result["summary"]["demo"]["with_counter_and_landing"], 1)
         self.assertEqual(result["summary"]["demo"]["without_landing"], 1)
         self.assertEqual(result["candidates"]["demo"][0]["entry_pages"],
                          [{"domain": "example.test", "path": "/landing"}])
         self.assertNotIn("redact", json.dumps(result))
-        self.assertEqual(paths, ["/json/v5/clients", "/json/v501/campaigns", "/json/v501/ads"])
+        self.assertEqual(paths, [
+            "/json/v5/clients", "/json/v501/campaigns", "/json/v501/campaigns", "/json/v501/ads",
+        ])
+        sleep.assert_awaited_once_with(1)
+        self.assertTrue(any("попытка 2/4" in line for line in progress))
+        self.assertNotIn("private-network-message", " ".join(progress))
+
+    async def test_metrika_discovery_reports_incomplete_without_retrying_denied_account(self):
+        requests = []
+
+        def responder(request):
+            requests.append(request)
+            return httpx.Response(403, text="hidden-content")
+
+        result = await crm_metrika_discover.discover(
+            settings(), date(2026, 12, 4), transport=httpx.MockTransport(responder),
+        )
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(result["state"], "incomplete")
+        self.assertEqual(result["summary"]["demo"]["failed_campaigns"], 2)
+        self.assertIn("HTTP 403", result["failures"]["demo/demo-cab"])
+        self.assertNotIn("hidden-content", json.dumps(result))
 
     def test_source_review_counts_unique_nontest_leads_and_flags_conflicts(self):
         blank = ("demo", date(2026, 12, 4), "unknown")
