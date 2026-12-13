@@ -235,6 +235,8 @@ class CRMTest(unittest.IsolatedAsyncioTestCase):
     async def test_google_retry_caps_attempts_and_skips_http_and_certificate_errors(self):
         for failure, expected, message in (
             ("timeout", 4, "ConnectTimeout"),
+            ("tls-wait-read", 4, "ConnectTimeout"),
+            ("tls-wait-write", 4, "ConnectTimeout"),
             ("certificate", 1, "ConnectError"),
             ("denied", 1, "Google API"),
         ):
@@ -247,6 +249,10 @@ class CRMTest(unittest.IsolatedAsyncioTestCase):
                         return httpx.Response(403, text="hidden-content")
                     if failure == "certificate":
                         raise httpx.ConnectError("hidden-content") from ssl.SSLCertVerificationError("fixture")
+                    if failure == "tls-wait-read":
+                        raise httpx.ConnectTimeout("hidden-content") from ssl.SSLWantReadError("fixture")
+                    if failure == "tls-wait-write":
+                        raise httpx.ConnectTimeout("hidden-content") from ssl.SSLWantWriteError("fixture")
                     raise httpx.ConnectTimeout("hidden-content")
 
                 async with httpx.AsyncClient(transport=httpx.MockTransport(responder)) as client:

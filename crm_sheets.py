@@ -175,7 +175,10 @@ def _temporary_google_error(exc):
     current = exc
     while current is not None and id(current) not in seen:
         seen.add(id(current))
-        if isinstance(current, ssl.SSLError):
+        # A non-blocking TLS handshake may be waiting for network I/O when it times out.
+        if isinstance(current, ssl.SSLError) and not isinstance(
+            current, (ssl.SSLWantReadError, ssl.SSLWantWriteError),
+        ):
             return False
         if isinstance(current, socket.gaierror):
             return current.errno == socket.EAI_AGAIN
