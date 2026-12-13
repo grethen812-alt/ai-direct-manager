@@ -17,7 +17,10 @@ import certifi
 import httpx
 
 from crm_ad_sources import _scope_campaigns
-from crm_leads import CRMError, LEADS, _day, parse_manifest, parsed_leads
+from crm_leads import (
+    CRMError, DECIMAL, LEADS, _day, automatic_source_channel, evidence_only_source,
+    parse_manifest, parsed_leads, source_marker_channel,
+)
 from crm_sheets import Settings, _access_token, _read_table, _roistat_visits
 from phase1_readonly import _direct_headers, _metrika_report, _require_direct_cabinet
 from phase1_reports import MAX_RETRY_SECONDS, report_arguments
@@ -43,12 +46,14 @@ async def check_direct(registry, expected, *, transport=None):
 
 async def check_sheets(settings, args, *, transport=None):
     row_manifest = [
-        ["snapshot_id", args.snapshot_id], ["schema_version", "1"], ["state", "published"],
+        ["snapshot_id", args.snapshot_id], ["schema_version", "1"], ["state", "preparing"],
         ["exported_at", args.exported_at], ["timezone", args.timezone],
         ["date_from", args.date_from], ["date_to", args.date_to],
         ["dictionary_version", settings.config["dictionary_version"]], ["lead_rows", str(args.rows)],
     ]
-    _, period, zone, _, count = parse_manifest(row_manifest, settings.config["dictionary_version"])
+    # Validate the values as the reader will see them when the owner publishes the snapshot.
+    reader_manifest = [[key, "published" if key == "state" else value] for key, value in row_manifest]
+    _, period, zone, _, count = parse_manifest(reader_manifest, settings.config["dictionary_version"])
     tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
     tls.load_verify_locations(cafile=certifi.where())
     async with httpx.AsyncClient(
@@ -92,11 +97,20 @@ async def check_sheets(settings, args, *, transport=None):
                        "w", encoding="utf-8") as file:
             json.dump(data, file, ensure_ascii=False, indent=2)
             file.write("\n")
+    manifest_file = getattr(args, "manifest_file", None)
+    if manifest_file:
+        if not manifest_file.is_absolute():
+            raise CRMError("Укажите абсолютный путь к локальному manifest.")
+        with os.fdopen(os.open(manifest_file, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600),
+                       "w", encoding="utf-8") as file:
+            for key, value in row_manifest:
+                file.write(f"{key}\t{value}\n")
     return {"rows": len(rows), "diagnostic": dict(diagnostic), "manifest": row_manifest}
 
 
 def source_review(leads, test_stages):
     sources, details, diagnostics = Counter(), Counter(), Counter()
+    confirmation, pending = Counter(), Counter()
     for lead_id, variants in leads.items():
         if lead_id.startswith("\x00"):
             diagnostics["invalid_id_rows"] += 1
@@ -110,25 +124,29 @@ def source_review(leads, test_stages):
         if len(is_test) != 1 or len(names) != 1:
             diagnostics["leads_with_conflicting_source_or_test_stage"] += 1
             continue
-        sources[next(iter(names))] += 1
+        name = next(iter(names))
+        sources[name] += 1
         if len(attribution) == 1:
             details[next(iter(attribution))] += 1
         else:
             diagnostics["leads_with_conflicting_source_detail"] += 1
 
-    def proposed(value):
-        source = value.casefold()
-        if re.match(r"^direct[0-9]+_(?:context|search|rs)", source) or re.match(r"^:utm:[^_ ]+_cpc(?:_|$)", source):
-            return "advertising"
-        if source == "organic" or source.startswith("seo_"):
-            return "non_advertising"
-        return "unknown"
+        rows = [row for _, _, _, row in variants]
+        decisions = {automatic_source_channel(row) for row in rows}
+        conflict = len(decisions) != 1 or any(hard_conflict for _, hard_conflict in decisions)
+        if conflict or (decisions == {("unknown", False)} and not evidence_only_source(name)):
+            if any(DECIMAL.fullmatch(row[6]) or (row[7] and row[6]) or all(row[8:11]) for row in rows):
+                pending[name] += 1
+            else:
+                confirmation[name] += 1
 
     return {
-        "sources": [{"source": name, "leads": count, "proposed_channel": proposed(name)}
+        "sources": [{"source": name, "leads": count, "proposed_channel": source_marker_channel(name)}
                     for name, count in sources.most_common()],
         "source_details": [{"source": pair[0], "detail": pair[1], "leads": count}
                            for pair, count in details.most_common()],
+        "needs_confirmation": [{"source": name, "leads": count} for name, count in confirmation.most_common()],
+        "pending_evidence": [{"source": name, "leads": count} for name, count in pending.most_common()],
         "diagnostic": dict(diagnostics),
     }
 
@@ -156,7 +174,9 @@ async def review_sources(args, env, *, transport=None):
                    "w", encoding="utf-8") as file:
         json.dump(data, file, ensure_ascii=False, indent=2)
         file.write("\n")
-    return {"rows": len(rows), "sources": len(data["sources"]), "diagnostic": data["diagnostic"]}
+    return {"rows": len(rows), "sources": len(data["sources"]),
+            "sources_needing_confirmation": len(data["needs_confirmation"]),
+            "diagnostic": data["diagnostic"]}
 
 
 async def check_services(settings, projects, day, *, transport=None):
@@ -211,6 +231,7 @@ def main():
     sheets = commands.add_parser("sheets")
     sheets.add_argument("--rows", type=int, required=True)
     sheets.add_argument("--review-file", type=Path)
+    sheets.add_argument("--manifest-file", type=Path)
     for name in ("snapshot-id", "exported-at", "timezone", "date-from", "date-to"):
         sheets.add_argument("--" + name, required=True)
     services = commands.add_parser("services")

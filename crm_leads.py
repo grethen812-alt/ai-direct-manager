@@ -20,6 +20,12 @@ MANIFEST = (
 )
 CHANNELS = ("advertising", "non_advertising", "unknown")
 ATTRIBUTION = ("matched", "ambiguous", "unmatched", "no_evidence")
+AUTOMATIC_SOURCE_POLICY = "confirmed-markers-v1"
+_PAID_MEDIUM = {"cpc", "ppc", "cpm", "cpv", "cpa", "paid_search", "paid_social", "paidsearch"}
+_EVIDENCE_ONLY = {
+    "", "unknown", "свой контакт", "входящий звонок", "входящая электронная почта",
+    "веб-сайт", "crm-форма",
+}
 PART = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}")
 DIRECT_ID = re.compile(r"[1-9][0-9]{0,18}")
 DECIMAL = re.compile(r"[0-9]{1,20}")
@@ -74,6 +80,7 @@ _CAMPAIGN["properties"].update(
 )
 _CAMPAIGN["dependentRequired"] = {"metrika_scope": ["metrika_timezone"]}
 _CONFIG_SCHEMA["properties"]["visit_lookback_days"] = {"type": "integer", "minimum": 1, "maximum": 30}
+_CONFIG_SCHEMA["properties"]["source_marker_policy"] = {"const": AUTOMATIC_SOURCE_POLICY}
 _CONFIG_SCHEMA["properties"]["roistat_projects"] = _mapping(_object(
     project_id=_ID,
     token_env={"type": "string", "pattern": r"^YD_CRM_ROISTAT_SECRET_[A-Z0-9_]{1,60}\Z"},
@@ -187,6 +194,34 @@ def check_header(header, columns):
         raise CRMError(_FORMAT)
 
 
+def source_marker_channel(value):
+    value = value.strip().casefold()
+    if (
+        re.match(r"^direct[0-9]+_(?:context|search|rs[a-z]*)_[0-9]+(?:_|$)", value)
+        or re.match(r"^:utm:[a-z0-9.-]+_cpc(?:_|$)", value)
+    ):
+        return "advertising"
+    if value in {"organic", "seo"} or re.fullmatch(r"seo_[a-z0-9_.-]+", value):
+        return "non_advertising"
+    return "unknown"
+
+
+def automatic_source_channel(row):
+    possible = {source_marker_channel(row[index]) for index in (4, 5)} - {"unknown"}
+    medium = row[9].casefold()
+    if re.fullmatch(r"[a-z0-9][a-z0-9_.-]{0,127}", row[8].casefold()):
+        if medium in _PAID_MEDIUM:
+            possible.add("advertising")
+        elif medium in {"organic", "seo"}:
+            possible.add("non_advertising")
+    return next(iter(possible)) if len(possible) == 1 else "unknown", len(possible) > 1
+
+
+def evidence_only_source(value):
+    value = value.strip().casefold()
+    return value in _EVIDENCE_ONLY or value.startswith(("chat2desk", "wazzup", "site_"))
+
+
 def parsed_leads(config, raw_leads, zone, period):
     projects = config["projects"]
     source_rules = {(rule["source"], rule["detail"]): rule["channel"] for rule in config["source_rules"]}
@@ -207,7 +242,9 @@ def parsed_leads(config, raw_leads, zone, period):
         if not period[0] <= day <= period[1]:
             raise CRMError(_SCOPE)
         alias = projects.get(project) if project else ""
-        channel = source_rules.get((source, detail), source_rules.get((source, ""), "unknown"))
+        channel = source_rules.get((source, detail), source_rules.get((source, "")))
+        if channel is None:
+            channel = automatic_source_channel(row)[0] if config.get("source_marker_policy") else "unknown"
         grouped[lead_id].add((alias, day, channel, row))
     return grouped
 

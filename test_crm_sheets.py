@@ -211,23 +211,29 @@ class CRMTest(unittest.IsolatedAsyncioTestCase):
     def test_source_review_counts_unique_nontest_leads_and_flags_conflicts(self):
         blank = ("demo", date(2026, 12, 4), "unknown")
 
-        def variant(source, stage="OPEN", detail=""):
-            return (*blank, ("", "", "", stage, source, detail))
+        def variant(source, stage="OPEN", detail="", roistat=""):
+            return (*blank, ("", "", "", stage, source, detail, roistat, "", "", "", "", "", ""))
 
         leads = {
             "first": {variant("organic")},
-            "second": {variant("direct8_search_fixture")},
+            "second": {variant("direct8_search_123_fixture")},
             "third": {variant("Веб-сайт", detail="one"), variant("Веб-сайт", detail="two")},
             "fourth": {variant("organic"), variant("Веб-сайт")},
+            "fifth": {variant("unclassified-marker")},
+            "sixth": {variant("other-marker", roistat="10001")},
             "test": {variant("organic", stage="TEST")},
             "\x002": {variant("organic")},
         }
         data = crm_preflight.source_review(leads, {"TEST"})
         self.assertEqual({row["source"]: (row["leads"], row["proposed_channel"]) for row in data["sources"]}, {
             "organic": (1, "non_advertising"),
-            "direct8_search_fixture": (1, "advertising"),
+            "direct8_search_123_fixture": (1, "advertising"),
             "Веб-сайт": (1, "unknown"),
+            "unclassified-marker": (1, "unknown"),
+            "other-marker": (1, "unknown"),
         })
+        self.assertEqual(data["needs_confirmation"], [{"source": "unclassified-marker", "leads": 1}])
+        self.assertEqual(data["pending_evidence"], [{"source": "other-marker", "leads": 1}])
         self.assertEqual(data["diagnostic"], {
             "invalid_id_rows": 1, "test_leads": 1, "leads_with_conflicting_source_detail": 1,
             "leads_with_conflicting_source_or_test_stage": 1,
@@ -278,6 +284,28 @@ class CRMTest(unittest.IsolatedAsyncioTestCase):
         ])
         for secret in (CLIENT, PRIVATE_MARKER, "lead-a", "fixture-proof", "synthetic-sheet", "fixture-campaign"):
             self.assertNotIn(secret, text)
+
+    async def test_source_policy_keeps_unknown_leads_and_separates_paid_channel_from_attribution(self):
+        fixture = Fixture()
+        fixture.rows = [
+            lead("paid-tracked", "QUAL-1", source="Входящий звонок", detail="", utm=UTM_FIRST),
+            lead("paid-no-campaign", "OPEN", source=":utm:example_cpc_spring", detail=""),
+            lead("organic", "OPEN", source="SEO_Yandex_Search", detail=""),
+            lead("contact", "QUAL-2", source="Свой контакт", detail=""),
+            lead("composite", "OPEN", source="organic", detail="", utm=("yandex", "cpc")),
+        ]
+        config = validate_config({**fixture_config(), "source_marker_policy": "confirmed-markers-v1"})
+        async with self.connect(fixture, config) as session:
+            result = await session.call_tool("crm_lead_quality_report", ARGS)
+        self.assertFalse(result.isError, result.content)
+        report = json.loads(result.content[0].text)
+        self.assertEqual(report["quality"]["gross_leads"], 5)
+        self.assertEqual(report["quality"]["qualified_leads"], 2)
+        self.assertEqual({key: value["gross_leads"] for key, value in report["channels"].items()}, {
+            "advertising": 2, "non_advertising": 1, "unknown": 2,
+        })
+        self.assertEqual(report["attribution"]["without_confirmed_campaign"]["advertising"]["gross_leads"], 1)
+        self.assertEqual(report["attribution"]["campaign_selection"]["quality"]["gross_leads"], 1)
 
     async def test_missing_evidence_and_conflicts_do_not_fabricate_attribution(self):
         fixture = Fixture()
@@ -505,15 +533,19 @@ class CRMTest(unittest.IsolatedAsyncioTestCase):
             transport=transport,
         ), {"expected": 7, "configured": 1, "verified": 1, "passed": False})
         from argparse import Namespace
-        result = await crm_preflight.check_sheets(cfg, Namespace(
-            snapshot_id="fixture-snapshot", exported_at="2026-12-11",
-            timezone="Europe/Moscow", rows=len(fixture.rows),
-            date_from=ARGS["date_from"], date_to=ARGS["date_to"],
-        ), transport=transport)
+        with tempfile.TemporaryDirectory() as directory:
+            manifest_file = Path(directory) / "manifest.tsv"
+            result = await crm_preflight.check_sheets(cfg, Namespace(
+                snapshot_id="fixture-snapshot", exported_at="2026-12-11",
+                timezone="Europe/Moscow", rows=len(fixture.rows), manifest_file=manifest_file,
+                date_from=ARGS["date_from"], date_to=ARGS["date_to"],
+            ), transport=transport)
+            self.assertEqual(manifest_file.stat().st_mode & 0o777, 0o600)
+            self.assertIn("state\tpreparing\n", manifest_file.read_text())
         self.assertEqual(result["rows"], len(fixture.rows))
         self.assertEqual(result["diagnostic"]["exact_duplicate_rows"], 2)
         self.assertEqual(result["diagnostic"]["no_project_variants"], 1)
-        self.assertEqual(dict(result["manifest"])["state"], "published")
+        self.assertEqual(dict(result["manifest"])["state"], "preparing")
         self.assertEqual(dict(result["manifest"])["exported_at"], "2026-12-11")
 
     def test_literal_unexpanded_macro_is_not_attribution_evidence(self):
