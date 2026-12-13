@@ -283,7 +283,7 @@ def lead_report(config, manifest_data, leads, sources, review_key, *, project, d
     campaign_residual = 0
     nonpaid_link_conflicts = 0
     without_project = 0
-    invalid_lead_ids = invalid_client_ids = 0
+    invalid_lead_ids = invalid_client_ids = invalid_non_test_rows = 0
     review = []
     for lead_id, variants in leads.items():
         if all(alias == "" for alias, _, _, _ in variants):
@@ -313,11 +313,13 @@ def lead_report(config, manifest_data, leads, sources, review_key, *, project, d
             unclassified["archived" if stage in config["archived_stages"] else "unknown"] += 1
         if category == config["test_category"]:
             continue
-        evidence = {} if invalid_lead else sources.evidence.get(lead_id, {})
-        channel, match, target = _match(source_channel, row, evidence)
         if invalid_lead:
+            invalid_non_test_rows += 1
             review.append({"lead_ref": review_ref(review_key, lead_id), "reason": "invalid_lead_id"})
-        elif row[7] is None:
+            continue
+        evidence = sources.evidence.get(lead_id, {})
+        channel, match, target = _match(source_channel, row, evidence)
+        if row[7] is None:
             review.append({"lead_ref": review_ref(review_key, lead_id), "reason": "invalid_client_id"})
         elif match != "matched" and not (channel == "non_advertising" and not evidence):
             review.append({"lead_ref": review_ref(review_key, lead_id), "reason": match})
@@ -414,6 +416,7 @@ def lead_report(config, manifest_data, leads, sources, review_key, *, project, d
         "review_next_offset": review_end if review_end < len(review) else None,
         "coverage": {"conflicting_leads": stage_conflicts, "leads_without_project": without_project,
                      "invalid_lead_id_rows": invalid_lead_ids, "invalid_client_id_rows": invalid_client_ids,
+                     "invalid_lead_id_non_test_rows": invalid_non_test_rows,
                      "deduplication_uncertain": bool(invalid_lead_ids),
                      "breakdowns_partial": bool(stage_conflicts or invalid_lead_ids), "ad_sources": sources.status,
                      "campaign_spend_available": bool(spend_by_campaign)},

@@ -208,6 +208,31 @@ class Fixture:
 
 
 class CRMTest(unittest.IsolatedAsyncioTestCase):
+    def test_source_review_counts_unique_nontest_leads_and_flags_conflicts(self):
+        blank = ("demo", date(2026, 12, 4), "unknown")
+
+        def variant(source, stage="OPEN", detail=""):
+            return (*blank, ("", "", "", stage, source, detail))
+
+        leads = {
+            "first": {variant("organic")},
+            "second": {variant("direct8_search_fixture")},
+            "third": {variant("Веб-сайт", detail="one"), variant("Веб-сайт", detail="two")},
+            "fourth": {variant("organic"), variant("Веб-сайт")},
+            "test": {variant("organic", stage="TEST")},
+            "\x002": {variant("organic")},
+        }
+        data = crm_preflight.source_review(leads, {"TEST"})
+        self.assertEqual({row["source"]: (row["leads"], row["proposed_channel"]) for row in data["sources"]}, {
+            "organic": (1, "non_advertising"),
+            "direct8_search_fixture": (1, "advertising"),
+            "Веб-сайт": (1, "unknown"),
+        })
+        self.assertEqual(data["diagnostic"], {
+            "invalid_id_rows": 1, "test_leads": 1, "leads_with_conflicting_source_detail": 1,
+            "leads_with_conflicting_source_or_test_stage": 1,
+        })
+
     @asynccontextmanager
     async def connect(self, fixture, config=None):
         server = crm_sheets.create_server(settings(config), transport=httpx.MockTransport(fixture.respond))
@@ -289,7 +314,7 @@ class CRMTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(parsed["coverage"]["ad_sources"]["direct_spend"], "incomplete")
             self.assertIsNone(parsed["attribution"]["campaigns"][0]["spend"])
 
-    async def test_invalid_lead_and_client_ids_keep_crm_counts(self):
+    async def test_invalid_lead_ids_stay_in_coverage_and_invalid_client_ids_keep_crm_counts(self):
         fixture = Fixture()
         fixture.rows[2][7] = "9.876543E+19"
         fixture.rows.append(lead("", "QUAL-2", detail=""))
@@ -298,10 +323,11 @@ class CRMTest(unittest.IsolatedAsyncioTestCase):
             result = await session.call_tool("crm_lead_quality_report", ARGS)
         self.assertFalse(result.isError, result.content)
         report = json.loads(result.content[0].text)
-        self.assertEqual(report["quality"]["gross_leads"], 9)
-        self.assertEqual(report["quality"]["qualified_leads"], 3)
+        self.assertEqual(report["quality"]["gross_leads"], 7)
+        self.assertEqual(report["quality"]["qualified_leads"], 2)
         self.assertEqual(report["coverage"]["invalid_client_id_rows"], 2)
         self.assertEqual(report["coverage"]["invalid_lead_id_rows"], 2)
+        self.assertEqual(report["coverage"]["invalid_lead_id_non_test_rows"], 2)
         self.assertTrue(report["coverage"]["deduplication_uncertain"])
         self.assertEqual(report["attribution"]["confirmed_methods"]["client_id"], 0)
         self.assertNotIn("9.876543E+19", result.content[0].text)

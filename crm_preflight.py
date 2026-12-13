@@ -5,6 +5,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import ssl
 import sys
 from collections import Counter
@@ -94,6 +95,70 @@ async def check_sheets(settings, args, *, transport=None):
     return {"rows": len(rows), "diagnostic": dict(diagnostic), "manifest": row_manifest}
 
 
+def source_review(leads, test_stages):
+    sources, details, diagnostics = Counter(), Counter(), Counter()
+    for lead_id, variants in leads.items():
+        if lead_id.startswith("\x00"):
+            diagnostics["invalid_id_rows"] += 1
+            continue
+        is_test = {row[3] in test_stages for _, _, _, row in variants}
+        if is_test == {True}:
+            diagnostics["test_leads"] += 1
+            continue
+        attribution = {(row[4], row[5]) for _, _, _, row in variants}
+        names = {source for source, _ in attribution}
+        if len(is_test) != 1 or len(names) != 1:
+            diagnostics["leads_with_conflicting_source_or_test_stage"] += 1
+            continue
+        sources[next(iter(names))] += 1
+        if len(attribution) == 1:
+            details[next(iter(attribution))] += 1
+        else:
+            diagnostics["leads_with_conflicting_source_detail"] += 1
+
+    def proposed(value):
+        source = value.casefold()
+        if re.match(r"^direct[0-9]+_(?:context|search|rs)", source) or re.match(r"^:utm:[^_ ]+_cpc(?:_|$)", source):
+            return "advertising"
+        if source == "organic" or source.startswith("seo_"):
+            return "non_advertising"
+        return "unknown"
+
+    return {
+        "sources": [{"source": name, "leads": count, "proposed_channel": proposed(name)}
+                    for name, count in sources.most_common()],
+        "source_details": [{"source": pair[0], "detail": pair[1], "leads": count}
+                           for pair, count in details.most_common()],
+        "diagnostic": dict(diagnostics),
+    }
+
+
+async def review_sources(args, env, *, transport=None):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,128}", args.sheet_id) or not args.output.is_absolute():
+        raise CRMError("Проверьте ID таблицы и абсолютный путь к локальному отчёту.")
+    if not 1 <= args.rows <= 50_000 or args.date_from > args.date_to:
+        raise CRMError("Проверьте число строк и даты CRM-среза.")
+    config = {"spreadsheet_id": args.sheet_id, "projects": {}, "source_rules": []}
+    credentials = [env[f"YD_CRM_GOOGLE_{field}"] for field in ("CLIENT_ID", "CLIENT_SECRET", "REFRESH_TOKEN")]
+    settings = Settings(config, *credentials, "")
+    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    tls.load_verify_locations(cafile=certifi.where())
+    async with httpx.AsyncClient(
+        transport=transport, timeout=15, trust_env=False, follow_redirects=False,
+        verify=tls, headers={"Accept-Encoding": "identity"},
+    ) as client:
+        token = await _access_token(client, settings)
+        rows = await _read_table(client, args.sheet_id, {"Authorization": f"Bearer {token}"},
+                                 "leads", LEADS, args.rows)
+    groups = parsed_leads(config, rows, ZoneInfo(args.timezone), (args.date_from, args.date_to))
+    data = source_review(groups, set(args.test_stage))
+    with os.fdopen(os.open(args.output, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600),
+                   "w", encoding="utf-8") as file:
+        json.dump(data, file, ensure_ascii=False, indent=2)
+        file.write("\n")
+    return {"rows": len(rows), "sources": len(data["sources"]), "diagnostic": data["diagnostic"]}
+
+
 async def check_services(settings, projects, day, *, transport=None):
     results = {}
     configured_projects = set(settings.config["projects"].values())
@@ -151,6 +216,14 @@ def main():
     services = commands.add_parser("services")
     services.add_argument("--project", action="append", required=True)
     services.add_argument("--day", type=_day, default=date.today())
+    review = commands.add_parser("review-sources")
+    review.add_argument("--sheet-id", required=True)
+    review.add_argument("--rows", type=int, required=True)
+    review.add_argument("--date-from", type=_day, required=True)
+    review.add_argument("--date-to", type=_day, required=True)
+    review.add_argument("--timezone", default="Europe/Moscow")
+    review.add_argument("--test-stage", action="append", required=True)
+    review.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     logging.disable(logging.CRITICAL)
     try:
@@ -158,8 +231,10 @@ def main():
             result = asyncio.run(check_direct(Registry.from_env(os.environ), args.expected))
         elif args.command == "sheets":
             result = asyncio.run(check_sheets(Settings.from_env(os.environ), args))
-        else:
+        elif args.command == "services":
             result = asyncio.run(check_services(Settings.from_env(os.environ), args.project, args.day))
+        else:
+            result = asyncio.run(review_sources(args, os.environ))
     except CRMError as exc:
         print(str(exc), file=sys.stderr)
         raise SystemExit(1) from None
