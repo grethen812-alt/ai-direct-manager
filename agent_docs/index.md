@@ -9,7 +9,16 @@
 
 ## Основные
 
-- `agent_docs/architecture.md` — архитектура и компоненты; актуально при изменениях системы.
+- [Текущая архитектура](architecture.md) — реализованный технический базис.
+- [Целевая архитектура AI Performance Manager](architecture/ai-performance-manager.md) — согласованная веб-платформа, модули, данные и права.
+- [Дорожная карта AI Performance Manager](guides/ai-performance-manager-roadmap.md) — план фаз, риски и открытые вопросы.
+- [Приёмка расширенной конфигурации аудитора](guides/auditor-operational-readiness.md) — связки, проверки источников и переход к Roistat.
+- [Контракт первого аудита](specs/2026-11-28-auditor-data-contract.md) — источники, поля, доступность и вопросы владельцу данных.
+- [План подключения CRM через закрытую Google Sheets](specs/2026-12-11-auditor-crm-sheets-pilot.md) — схема обезличенной выгрузки, атрибуция, встречи и приёмка.
+- [Офлайн-конверсии Метрики](specs/2026-11-28-auditor-offline-attribution.md) — возможности API, ключи и надёжность обогащения CRM.
+- [Мультиаккаунтный охват, аудит стратегий и мониторинг](specs/2026-11-30-auditor-coverage-and-monitoring.md) — целевые правила API, прав, сводки и приёмки.
+- [Оценка эффекта и конкурентная аналитика](specs/2026-12-11-auditor-effect-and-competitive-intelligence.md) — встречи, история изменений и оценка источников.
+- [Синтетический сценарий Auditor](guides/auditor-control-scenario.md) — входные таблицы, ожидаемые результаты и приёмка.
 - `agent_docs/invariants.md` — жёсткие правила продукта (нарушение = баг); сверяться при изменениях данных, безопасности, API.
 - `agent_docs/adr/` — атомарный журнал значимых решений (по файлу на решение). Правила: `agent_docs/adr/README.md`.
 - `agent_docs/development-history/` — атомарный журнал итераций (по файлу на итерацию). Правила: `agent_docs/development-history/README.md`.
