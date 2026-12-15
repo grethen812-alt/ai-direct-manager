@@ -307,7 +307,8 @@ async def _read_table(client, spreadsheet_id, headers, sheet, columns, count, *,
     return rows
 
 
-async def read_crm_snapshot(settings, cfg, start, end, transport=None, *, checkpoint=None, progress=None):
+async def read_crm_snapshot(settings, cfg, start, end, transport=None, *, checkpoint=None, progress=None,
+                            cache_only=False):
     """Read manifest and each page once per immutable control snapshot."""
     def check_manifest(rows):
         manifest = parse_manifest(rows, cfg["dictionary_version"])
@@ -348,6 +349,8 @@ async def read_crm_snapshot(settings, cfg, start, end, transport=None, *, checkp
     if saved is not None:
         manifest = check_manifest(saved)
         rows = await read_pages(saved, manifest)
+    elif cache_only:
+        raise CRMError("Опубликованный срез CRM отсутствует в контрольных точках.")
     else:
         tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
         tls.load_verify_locations(cafile=certifi.where())
