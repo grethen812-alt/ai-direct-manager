@@ -90,17 +90,25 @@ def coverage_status(evidence, unresolved):
     return "needs_review"
 
 
-async def review(allowed, rows, pilot, token, start, end, output, *, transport=None, inspect_page=landing_tags):
-    required, disputed = plan(rows)
-    signature = sha256(json.dumps(
-        [rows, sorted(pilot), start.isoformat(), end.isoformat()], ensure_ascii=False,
+def review_signature(allowed, rows, pilot, additional_counters, start, end, full_review):
+    return sha256(json.dumps(
+        [rows, sorted(pilot), sorted(additional_counters), start.isoformat(), end.isoformat(), full_review,
+         sorted((key, allowed[key].client_id) for key, *_ in rows)], ensure_ascii=False,
     ).encode()).hexdigest()
+
+
+async def review(allowed, rows, pilot, token, start, end, output, *, transport=None, inspect_page=landing_tags,
+                 full_review=False, additional_counters=()):
+    required, disputed = plan(rows)
+    if full_review:
+        disputed = [row for row in rows if row[1] and row[2]]
+    signature = review_signature(allowed, rows, pilot, additional_counters, start, end, full_review)
     access, findings = {}, []
     if output.exists():
         previous = _state_json(output)
-        if previous.get("signature") == signature and not previous["complete"]:
+        if previous.get("signature") == signature and (full_review or not previous["complete"]):
             access.update({int(counter): info for counter, info in previous["access"].items()
-                           if info["status"] == "available"})
+                           if info["status"] == "available" and "goals_status" not in info})
             findings.extend(row for row in previous["findings"]
                             if all(item["visits"] is not None for item in row["evidence"]))
     done = {(row["product"], row["account"], row["campaign_id"], row["domain"], row["path"])
@@ -134,13 +142,13 @@ async def review(allowed, rows, pilot, token, start, end, output, *, transport=N
                 data = (await call(lambda: read(counter), f"[Метрика] Счётчик {counter}"))["counter"]
                 if type(data["id"]) is not int or data["id"] != counter:
                     raise ValueError
-                info = {"status": "available", **{key: data[key] for key in ("name", "site", "site2", "mirrors2")
+                info = {"status": "available", **{key: data[key] for key in ("name", "site", "site2", "mirrors2", "time_zone_name")
                                                   if key in data}}
             except httpx.HTTPStatusError as exc:
                 return {"status": f"http_{exc.response.status_code}"}
             except (httpx.RequestError, asyncio.TimeoutError, ValueError, KeyError, TypeError):
                 return {"status": "unavailable"}
-            if any(counter in ids for _, ids, _, _ in disputed) or counter in pilot:
+            if full_review or any(counter in ids for _, ids, _, _ in disputed) or counter in pilot:
                 try:
                     data = await call(lambda: read(counter, "/goals"), f"[Метрика] Цели {counter}")
                     info["goals"] = [{key: goal[key] for key in ("id", "name", "type") if key in goal}
@@ -162,7 +170,7 @@ async def review(allowed, rows, pilot, token, start, end, output, *, transport=N
             return {"counter_id": counter, "visits": visits, "tag": tag}
 
         async def run():
-            for counter in sorted(required | pilot):
+            for counter in sorted(required | pilot | set(additional_counters)):
                 if counter not in access:
                     access[counter] = await metadata(counter)
                     publish()

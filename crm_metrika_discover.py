@@ -298,7 +298,7 @@ async def _run_scopes(tasks, completed, failures, checkpoint, signature, progres
 
 
 async def discover(settings, day, *, transport=None, progress=None, checkpoint=None, deadline=None, delays=(),
-                   mode="all", campaign_ids=()):
+                   mode="all", campaign_ids=(), prior_rows=()):
     if settings.registry is None:
         raise CRMError("Загрузите отдельное окружение аудитора.")
     proposals, totals, failures, tasks = defaultdict(list), {}, {}, {}
@@ -325,6 +325,14 @@ async def discover(settings, day, *, transport=None, progress=None, checkpoint=N
     if mode == "active":
         signature = sha256(f"active:{signature}".encode()).hexdigest()
     completed = _load_checkpoint(checkpoint, signature, tasks, allow_subset=mode == "active")
+    if mode == "active" and not completed and prior_rows:
+        prior = {(row["account"], row["campaign_id"]): row for row in prior_rows}
+        for key, (_scope, items) in tasks.items():
+            stamp = "prior_snapshot"
+            entries = [prior[(item["account"], int(item["campaign_id"]))] for item in items
+                       if (item["account"], int(item["campaign_id"])) in prior]
+            if entries:
+                completed[key] = {"captured_at": stamp, "entries": entries}
     resumed = len(completed)
     if resumed and progress is not None:
         progress(f"[Метрика] Восстановлены завершённые области: {resumed}.")
