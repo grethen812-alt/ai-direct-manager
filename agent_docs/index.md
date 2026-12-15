@@ -10,8 +10,9 @@
 ## Основные
 
 - [Текущая архитектура](architecture.md) — реализованный технический базис.
-- [Целевая архитектура AI Performance Manager](architecture/ai-performance-manager.md) — согласованная схема модулей, данных и прав.
+- [Целевая архитектура AI Performance Manager](architecture/ai-performance-manager.md) — проект корпоративной веб-платформы, модулей, данных и прав.
 - [Дорожная карта AI Performance Manager](guides/ai-performance-manager-roadmap.md) — план фаз, риски и открытые вопросы.
+- [Приёмка расширенной конфигурации аудитора](guides/auditor-operational-readiness.md) — связки, проверки источников и переход к Roistat.
 - [Контракт первого аудита](specs/2026-11-28-auditor-data-contract.md) — источники, поля, доступность и вопросы владельцу данных.
 - [План подключения CRM через закрытую Google Sheets](specs/2026-12-11-auditor-crm-sheets-pilot.md) — схема обезличенной выгрузки, атрибуция, встречи и приёмка.
 - [Офлайн-конверсии Метрики](specs/2026-11-28-auditor-offline-attribution.md) — возможности API, ключи и надёжность обогащения CRM.
