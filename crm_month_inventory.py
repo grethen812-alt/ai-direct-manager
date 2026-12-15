@@ -9,7 +9,7 @@ from pathlib import Path
 
 from crm_audit_periods import month_period
 from crm_control_resume import Checkpoint, private_dir
-from crm_leads import CRMError, validate_config
+from crm_leads import CRMError, stage_key, validate_config
 from crm_metrika_discover import _save_json, _state_json
 from crm_month_report import numeric
 from crm_sheets import Settings, read_crm_snapshot
@@ -28,7 +28,8 @@ def stage_review(leads, config, period):
             conflicts[tuple(sorted(observed))] += 1
         else:
             stage = next(iter(observed))
-            if stage not in stages and stage not in archived:
+            key = stage_key(config, stage)
+            if key not in stages and key not in archived:
                 unknown[stage] += 1
     return {
         "unknown": [{"stage": stage, "lead_count": count} for stage, count in sorted(unknown.items())],

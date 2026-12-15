@@ -61,7 +61,7 @@ _CONFIG_SCHEMA = _object(
     spreadsheet_id={**_TEXT, "pattern": r"^[A-Za-z0-9_-]+\Z"},
     dictionary_version=_ALIAS,
     projects={**_mapping(_ALIAS), "minProperties": 1},
-    categories={**_array(_ALIAS, minimum=8), "maxItems": 8},
+    categories=_array(_ALIAS, minimum=1),
     stages={**_mapping(_ALIAS), "minProperties": 2},
     archived_stages=_array(_TEXT),
     qualified_stages={**_array(_TEXT, minimum=2), "maxItems": 2},
@@ -93,6 +93,7 @@ _CONFIG_SCHEMA["properties"]["roistat_projects"] = _mapping(_object(
     token_env={"type": "string", "pattern": r"^YD_CRM_ROISTAT_SECRET_[A-Z0-9_]{1,60}\Z"},
 ))
 _CONFIG = Draft202012Validator(_CONFIG_SCHEMA)
+_CONFIG_SCHEMA["properties"]["trash_categories"] = _array(_ALIAS)
 _SOURCE_DICTIONARY_SCHEMA = _object(
     version=_ALIAS,
     known_sources=_array({"type": "string", "minLength": 1, "maxLength": 512}),
@@ -124,18 +125,24 @@ def valid_source_rules(rules):
     )
 
 
-def validate_config(config):
-    if not _CONFIG.is_valid(config):
-        raise CRMError(_FORMAT)
+def validate_stage_categories(config):
     categories = set(config["categories"])
     stages = config["stages"]
-    disqualifying = {config["test_category"], config["trash_category"]}
+    trash = trash_categories(config)
+    disqualifying = {config["test_category"], *trash}
     if (
-        len(disqualifying) != 2 or not (disqualifying | set(stages.values())) <= categories
+        config["test_category"] in trash or config["trash_category"] == config["test_category"]
+        or not (disqualifying | set(stages.values())) <= categories
         or stages.keys() & set(config["archived_stages"])
         or any(stage not in stages or stages[stage] in disqualifying for stage in config["qualified_stages"])
     ):
         raise CRMError(_FORMAT)
+
+
+def validate_config(config):
+    if not _CONFIG.is_valid(config):
+        raise CRMError(_FORMAT)
+    validate_stage_categories(config)
     campaigns = {(item["project"], item["account"], item["campaign_id"]) for item in config["campaigns"]}
     roistat_projects = config.get("roistat_projects", {})
     roistat_ids = {item["project_id"] for item in roistat_projects.values()}
@@ -159,6 +166,19 @@ def validate_config(config):
         except (ValueError, ZoneInfoNotFoundError):
             raise CRMError(_FORMAT) from None
     return config
+
+
+def trash_categories(config):
+    return config.get("trash_categories", (config["trash_category"],))
+
+
+def stage_key(config, stage):
+    if stage in config["stages"] or stage in config["archived_stages"]:
+        return stage
+    # Preserve compatibility with rules authored when the Sheets reader trimmed stage cells.
+    if "trash_categories" not in config or stage.strip() in config.get("legacy_trim", ()):
+        return stage.strip()
+    return stage
 
 
 def _day(value):
@@ -220,7 +240,7 @@ def _row(raw, columns, *, tolerate_ids=False):
     result = []
     for index, value in enumerate(padded):
         if type(value) is str and len(value) <= 512 and not value.lstrip().startswith("="):
-            result.append(value.strip())
+            result.append(value if columns is LEADS and index == 3 else value.strip())
         elif tolerate_ids and index in (0, 7):
             # A number or formula might already have lost precision in Sheets.
             # Do not stringify it or retain the original value.
@@ -328,9 +348,11 @@ def _metrics(counts, *, partial=False, gross_uncertain=False):
     trash = None if partial else counts["trash_leads"]
     return {
         "gross_leads": gross, "qualified_leads": qualified, "trash_leads": trash,
+        "quality_leads": gross - trash if gross is not None and trash is not None else None,
+        "quality_leads_provisional": bool(counts["unclassified_leads"]),
         "qualified_share": qualified / gross if gross and qualified is not None else None,
         "trash_share": trash / gross if gross and trash is not None else None,
-        "gross_cpl": None, "qualified_cpl": None,
+        "gross_cpl": None, "qualified_cpl": None, "quality_cpl": None,
     }
 
 
@@ -339,7 +361,8 @@ def _increment(counts, category, stage, config):
         return
     counts["gross_leads"] += 1
     counts["qualified_leads"] += stage in config["qualified_stages"]
-    counts["trash_leads"] += category == config["trash_category"]
+    counts["trash_leads"] += category in trash_categories(config)
+    counts["unclassified_leads"] += category is None and stage not in config["archived_stages"]
 
 
 def _cost_status(metrics, spend, complete_attribution):
@@ -349,7 +372,8 @@ def _cost_status(metrics, spend, complete_attribution):
         return "currency_unknown"
     if not complete_attribution:
         return "incomplete_attribution"
-    for metric, denominator in (("gross_cpl", "gross_leads"), ("qualified_cpl", "qualified_leads")):
+    for metric, denominator in (("gross_cpl", "gross_leads"), ("qualified_cpl", "qualified_leads"),
+                                ("quality_cpl", "quality_leads")):
         if metrics[denominator]:
             metrics[metric] = str((Decimal(spend["amount"]) / metrics[denominator]).quantize(Decimal("0.01")))
     return "computed" if metrics["gross_leads"] else "zero_denominator"
@@ -390,7 +414,7 @@ def lead_report(config, manifest_data, leads, sources, review_key, *, project, d
             stage_conflicts += 1
             review.append({"lead_ref": review_ref(review_key, lead_id), "reason": "conflicting_crm_rows"})
             same_membership = len(relevant) == len(variants)
-            tests = {config["stages"].get(row[3]) == config["test_category"] for _, _, _, row in variants}
+            tests = {config["stages"].get(stage_key(config, row[3])) == config["test_category"] for _, _, _, row in variants}
             if same_membership and tests == {False}:
                 totals["gross_leads"] += 1
             elif not same_membership or len(tests) > 1:
@@ -400,7 +424,7 @@ def lead_report(config, manifest_data, leads, sources, review_key, *, project, d
         invalid_lead = lead_id.startswith("\x00")
         invalid_lead_ids += invalid_lead
         invalid_client_ids += row[7] is None
-        stage = row[3]
+        stage = stage_key(config, row[3])
         category = config["stages"].get(stage)
         if category is not None:
             distribution[category] += 1

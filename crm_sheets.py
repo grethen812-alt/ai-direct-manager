@@ -31,6 +31,7 @@ from phase1_routing import PROFILE_ENV, REGISTRY_ENV, Registry
 
 _CONFIG_ENV = "YD_CRM_CONFIG_FILE"
 _SOURCE_DIRECTORY_ENV = "YD_CRM_SOURCE_DICTIONARY_DIR"
+_STAGE_DIRECTORY_ENV = "YD_CRM_STAGE_DICTIONARY_DIR"
 _GOAL_DICTIONARY_ENV = "YD_CRM_METRIKA_GOAL_DICTIONARY_FILE"
 _SOURCE_VERSION_PATTERN = r"[a-z][a-z0-9_-]{0,63}"
 _OAUTH_URL = "https://oauth2.googleapis.com/token"
@@ -53,6 +54,7 @@ _TOOL = Tool(
             "date_to": {"type": "string", "maxLength": 10},
             "review_offset": {"type": "integer", "minimum": 0, "maximum": 50_000},
             "source_dictionary_version": {"type": "string", "pattern": "^" + _SOURCE_VERSION_PATTERN + "$"},
+            "stage_dictionary_version": {"type": "string", "pattern": "^" + _SOURCE_VERSION_PATTERN + "$"},
             "campaign_mode": {
                 "type": "string", "enum": ["active", "all"],
                 "description": "Use current ON campaigns (default), or all permitted project campaigns.",
@@ -99,6 +101,19 @@ class Settings:
     roistat_tokens: dict = field(default_factory=dict, repr=False)
     source_dictionary_dir: Path | None = field(default=None, repr=False)
     metrika_goal_dictionary: Path | None = field(default=None, repr=False)
+    stage_dictionary_dir: Path | None = field(default=None, repr=False)
+
+    def stage_configuration(self, config, version=None):
+        if self.stage_dictionary_dir is None and version is None:
+            return config, None
+        if self.stage_dictionary_dir is None or not self.stage_dictionary_dir.is_absolute():
+            raise CRMError("Версионный справочник стадий CRM не настроен.")
+        from crm_control_resume import private_dir
+        from crm_stage_rules import apply_rules, read_rules
+
+        private_dir(self.stage_dictionary_dir)
+        rules, revision = read_rules(self.stage_dictionary_dir, version, use_active=True)
+        return apply_rules(config, rules), revision
 
     def source_configuration(self, version=None):
         if self.source_dictionary_dir is None:
@@ -150,7 +165,8 @@ class Settings:
                 raise ValueError
             source_directory = Path(env[_SOURCE_DIRECTORY_ENV]) if _SOURCE_DIRECTORY_ENV in env else None
             goal_path = Path(env[_GOAL_DICTIONARY_ENV]) if _GOAL_DICTIONARY_ENV in env else None
-            return cls(config, *credentials, review_key, registry, tokens, source_directory, goal_path)
+            stage_directory = Path(env[_STAGE_DIRECTORY_ENV]) if _STAGE_DIRECTORY_ENV in env else None
+            return cls(config, *credentials, review_key, registry, tokens, source_directory, goal_path, stage_directory)
         except (AttributeError, OSError, KeyError, ValueError, RecursionError):
             raise CRMError("Проверьте закрытую конфигурацию CRM и переменные Google OAuth.") from None
 
@@ -376,6 +392,7 @@ async def read_crm_snapshot(settings, cfg, start, end, transport=None, *, checkp
 async def _report(settings, args, transport, *, snapshot=None, checkpoint=None, progress=None, budget=85,
                   include_roistat=True, delivery=None, delivery_partial=False):
     cfg, source_dictionary, _ = settings.source_configuration(args.get("source_dictionary_version"))
+    cfg, stage_dictionary = settings.stage_configuration(cfg, args.get("stage_dictionary_version"))
     start, end = _day(args["date_from"]), _day(args["date_to"])
     ids = args.get("campaign_ids")
     mode = "explicit" if ids is not None else args.get("campaign_mode", "active")
@@ -401,6 +418,8 @@ async def _report(settings, args, transport, *, snapshot=None, checkpoint=None, 
     )
     if source_dictionary is not None:
         report["source_dictionary"] = source_dictionary
+    if stage_dictionary is not None:
+        report["stage_dictionary"] = stage_dictionary
     # The commissioning CLI uses Settings from this module; import its reusable read path lazily.
     from crm_metrika_discover import audit_candidates
 

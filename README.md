@@ -155,6 +155,7 @@ Wordstat API работает через Yandex Cloud. Нужен **платёж
 | `YD_CRM_GOOGLE_CLIENT_ID` | Для профиля CRM | ID OAuth-клиента Google с доступом на чтение Sheets |
 | `YD_CRM_GOOGLE_CLIENT_SECRET` | Для профиля CRM | Секрет OAuth-клиента, передаётся через окружение |
 | `YD_CRM_GOOGLE_REFRESH_TOKEN` | Для профиля CRM | Токен обновления выделенной учётной записи Google с правами просмотра |
+| `YD_CRM_STAGE_DICTIONARY_DIR` | Нет | Абсолютный путь к закрытому каталогу версий справочника стадий CRM |
 | `YD_CRM_REVIEW_KEY` | Для профиля CRM | Закрытый ключ HMAC для кодов спорных лидов |
 | `YD_CRM_METRIKA_GOAL_DICTIONARY_FILE` | Нет | Абсолютный путь к закрытому справочнику целей для дополнительного отчёта Метрики в профиле CRM |
 | `YD_PHASE1_REGISTRY_FILE` | Режим закрытого реестра | Абсолютный путь к закрытому файлу реестра |

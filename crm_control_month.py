@@ -229,6 +229,7 @@ async def run_month(settings, raw, direct_profile, period, root, directory, envi
     _save_json(directory / "crm-config.json", config)
     registry = Registry.from_env({**environment, REGISTRY_ENV: str(registry_path), PROFILE_ENV: _PROFILE})
     configured = replace(settings, registry=registry, config=config, metrika_goal_dictionary=goals_path)
+    _, stage_revision = configured.stage_configuration(config)
     summary = {"period": period.as_dict(), "timezone": zone, "delivered_campaigns": len(delivered),
                "failed_batches": {"direct": len(direct_errors), "discovery": len(discovery_errors),
                                   "metrika_visits": len(visit_errors)},
@@ -240,12 +241,16 @@ async def run_month(settings, raw, direct_profile, period, root, directory, envi
         if not data:
             summary["cases"][project] = {"status": "delivery_unavailable" if partial else "no_confirmed_impressions"}
             continue
-        key = ("finished-report", project, _digest([registry_data, goals, sorted(data.items()), partial]))
+        report_inputs = [registry_data, goals, sorted(data.items()), partial]
+        if stage_revision is not None:
+            report_inputs.append(stage_revision)
+        key = ("finished-report", project, _digest(report_inputs))
         report = cache.read(key)
         if report is None:
             try:
                 result = await asyncio.wait_for(_report(
-                    configured, {"project": project, **period.as_dict(), "campaign_ids": sorted(int(c) for _, c in data)},
+                    configured, {"project": project, **period.as_dict(), "campaign_ids": sorted(int(c) for _, c in data),
+                                 **({"stage_dictionary_version": stage_revision["version"]} if stage_revision else {})},
                     transport, snapshot=snapshot, checkpoint=cache, progress=progress, budget=210,
                     include_roistat=False, delivery=data, delivery_partial=partial,
                 ), timeout=225)

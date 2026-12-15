@@ -660,6 +660,7 @@ class CRMTest(unittest.IsolatedAsyncioTestCase):
         report = json.loads(text)
         self.assertEqual(report["quality"], {
             "gross_leads": 7, "qualified_leads": 2, "trash_leads": 1,
+            "quality_leads": 6, "quality_leads_provisional": True, "quality_cpl": None,
             "qualified_share": 2 / 7, "trash_share": 1 / 7, "gross_cpl": None, "qualified_cpl": None,
         })
         self.assertEqual({key: value["gross_leads"] for key, value in report["channels"].items()}, {
