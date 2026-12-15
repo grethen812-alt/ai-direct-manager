@@ -5,13 +5,16 @@ import os
 import sys
 import tempfile
 from collections import Counter, defaultdict
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from html import escape
 from pathlib import Path
 
 from crm_control_resume import private_dir
 from crm_leads import CRMError
 from crm_metrika_discover import _state_json
+
+_NO_DATA = "Нет данных"
+_PERIOD_KEYS = ("date_from", "date_to")
 
 _PRODUCTS = {"cynteka": "Синтека", "facekit": "Фейскит", "mysnab": "Майснаб", "zakupay": "Закупай"}
 _LABELS = {
@@ -49,30 +52,56 @@ def table(headers, rows):
     return "\n".join([line(headers), line(["---"] * len(headers)), *(line(row) for row in rows)])
 
 
+def mapping(value):
+    return value if isinstance(value, dict) else {}
+
+
+def records(value):
+    return [row for row in value if isinstance(row, dict)] if isinstance(value, list) else []
+
+
+def numeric(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        result = Decimal(str(value))
+    except InvalidOperation:
+        return None
+    return result if result.is_finite() else None
+
+
 def number(value):
-    return "—" if value is None else str(value)
+    return _NO_DATA if value in (None, "") else str(value)
 
 
 def decimal(value):
-    return f"{Decimal(str(value)):.2f}".replace(".", ",")
+    amount = numeric(value)
+    return _NO_DATA if amount is None else f"{amount:.2f}".replace(".", ",")
 
 
 def divide(a, b):
-    return None if a is None or not b else Decimal(str(a)) / Decimal(str(b))
+    numerator, denominator = numeric(a), numeric(b)
+    return None if numerator is None or not denominator else numerator / denominator
+
+
+def sum_known(rows, key):
+    values = [numeric(row.get(key)) for row in rows]
+    return sum(values) if values and all(value is not None for value in values) else None
 
 
 def pct(value):
-    return "—" if value is None else decimal(Decimal(str(value)) * 100) + "%"
+    share = numeric(value)
+    return _NO_DATA if share is None else decimal(share * 100) + "%"
 
 
 def money(value, currency=None):
-    if value is None:
-        return "—"
+    if numeric(value) is None:
+        return _NO_DATA
     return decimal(value) + (" " + currency if currency else " (валюта не указана)")
 
 
 def crm_cells(item):
-    observed = item.get("confirmed_leads_observed") or {}
+    observed = mapping(item.get("confirmed_leads_observed"))
 
     def lead(name):
         value = item.get(name)
@@ -81,151 +110,186 @@ def crm_cells(item):
     confirmed_price = item.get("cost_status") == "computed"
     return [
         lead("gross_leads"), lead("qualified_leads"), pct(item.get("qualified_share")),
-        decimal(item["gross_cpl"]) if confirmed_price and item.get("gross_cpl") is not None else "—",
-        decimal(item["qualified_cpl"]) if confirmed_price and item.get("qualified_cpl") is not None else "—",
+        decimal(item.get("gross_cpl")) if confirmed_price else _NO_DATA,
+        decimal(item.get("qualified_cpl")) if confirmed_price else _NO_DATA,
     ]
 
 
 def campaign_key(row):
-    return row["account"], str(row["campaign_id"])
+    account, campaign = row.get("account"), row.get("campaign_id")
+    if account and campaign is not None:
+        return str(account), str(campaign)
+    return None
 
 
 def label(value):
-    return _LABELS.get(value, value or "—")
+    return _LABELS.get(value, value or _NO_DATA)
 
 
 def reasons(coverage):
     if not coverage:
-        return "нет сведений о покрытии"
-    reason_text = [f"{label(key)} ({count})" for key, count in sorted(coverage.get("reasons", {}).items())]
+        return _NO_DATA
+    reason_text = [f"{label(key)} ({count})" for key, count in sorted(mapping(coverage.get("reasons")).items())]
     return "; ".join([label(coverage.get("status")), *reason_text])
 
 
 def goal_display(goals, group):
-    if not any(row["group"] == group for row in goals):
-        return "—"
-    return "; ".join(
-        f'{row["counter_id"]}/{row["goal_id"]} · {row.get("scope", "—")}: '
-        + (number(row.get("reaches")) if row.get("status") == "available" else "—")
+    details = [
+        f'{number(row.get("counter_id"))}/{number(row.get("goal_id"))} · {row.get("scope") or _NO_DATA}: '
+        + (number(row.get("reaches")) if row.get("status") == "available" else _NO_DATA)
         + (" (часть периода)" if row.get("period_partial") else "")
-        for row in goals if row["group"] == group
-    )
+        for row in goals if row.get("group") == group
+    ]
+    return "; ".join(details) if details else _NO_DATA
 
 
-def render(summary, delivery, config, audits):
-    period = summary["period"]
-    if {key: delivery[key] for key in ("date_from", "date_to")} != period:
+def saved_period(source):
+    nested = mapping(source.get("period"))
+    return {key: nested.get(key) or source.get(key) for key in _PERIOD_KEYS}
+
+
+def render(summary, delivery, config, audits, *, missing_files=()):
+    summary_period, delivery_period = saved_period(summary), saved_period(delivery)
+    if any(summary_period[key] and delivery_period[key] and summary_period[key] != delivery_period[key]
+           for key in _PERIOD_KEYS):
         raise CRMError("Периоды сводки и отчёта Директа расходятся.")
-    groups, campaign_config = defaultdict(list), {}
-    for item in config["campaigns"]:
-        campaign_config[item["project"], *campaign_key(item)] = item
-    for row in delivery["campaigns"]:
-        groups[row["product"]].append(row)
+    period = {key: summary_period[key] or delivery_period[key] for key in _PERIOD_KEYS}
+    cases = mapping(summary.get("cases"))
+    groups = defaultdict(list)
+    campaign_config = {}
+    for item in records(config.get("campaigns")):
+        key = campaign_key(item)
+        if item.get("project") and key:
+            campaign_config[item["project"], *key] = item
+    invalid_delivery = 0
+    delivered_count = None
+    if isinstance(delivery.get("campaigns"), list):
+        delivered_count = len(delivery["campaigns"])
+    for row in records(delivery.get("campaigns")):
+        if row.get("product") and campaign_key(row):
+            groups[row["product"]].append(row)
+        else:
+            invalid_delivery += 1
 
     lines = ["# Контрольный отчёт по рекламе", "",
-             f'**Период** {period["date_from"]} — {period["date_to"]} включительно, {summary["timezone"]}.', "",
-             f'**Кампаний с показами** {len(delivery["campaigns"])}.', "",
-             "— означает, что показатель не подтверждён. ≥ показывает нижнюю границу по связанным лидам.",
+             f'**Период** {number(period["date_from"])} — {number(period["date_to"])} включительно, '
+             f'{summary.get("timezone") or _NO_DATA}.', "",
+             f'**Кампаний с показами** {number(delivered_count)}.', "",
+             "«Нет данных» означает, что показатель не подтверждён. ≥ показывает нижнюю границу по связанным лидам.",
              "Достижения целей Метрики даны раздельно по счётчику, цели и области. "
              "CRM определяет число и квалификацию лидов.", ""]
-    overall = summary.get("metrika_coverage", {})
+    if missing_files or invalid_delivery:
+        lines.extend(["Ограничения исходных файлов — " + ", ".join(
+            [f"отсутствует {name}" for name in missing_files]
+            + ([f"строк Директа без идентификатора кампании: {invalid_delivery}"] if invalid_delivery else [])
+        ) + ".", ""])
+    overall = mapping(summary.get("metrika_coverage"))
     if overall:
         lines.extend(["Покрытие Метрики по кампаниям — "
                       + ", ".join(f"{label(key)}: {value}" for key, value in overall.items()) + ".", ""])
-    failed = {key: count for key, count in summary.get("failed_batches", {}).items() if count}
+    failed = {key: count for key, count in mapping(summary.get("failed_batches")).items() if count}
     if failed:
         lines.extend(["Незавершённые пачки — " + ", ".join(f"{key}: {value}" for key, value in failed.items()) + ".", ""])
 
-    for project in sorted(set(groups) | summary["cases"].keys()):
+    for project in sorted(groups.keys() | cases.keys() | audits.keys()):
         data = sorted(groups[project], key=campaign_key)
-        case = summary["cases"].get(project, {})
-        audit = audits.get(project, {}) if case.get("status") in {"produced", "partial"} else {}
-        if audit and (audit.get("project") != project or any(audit.get(k) != v for k, v in period.items())):
-            raise CRMError("Один из отчётов CRM относится к другому продукту или периоду.")
-        attribution = audit.get("attribution", {})
-        campaigns = {campaign_key(row): row for row in attribution.get("campaigns", [])}
-        selection = attribution.get("campaign_selection", {})
-        goal_report = audit.get("metrika_goals", {})
+        case = mapping(cases.get(project))
+        audit = mapping(audits.get(project)) if case.get("status") in {None, "produced", "partial"} else {}
+        ignored_audit = audit and (audit.get("project") not in {None, project}
+                                   or any(audit.get(k) and v and audit[k] != v for k, v in period.items()))
+        if ignored_audit:
+            audit = {}
+        attribution = mapping(audit.get("attribution"))
+        campaigns = {campaign_key(row): row for row in records(attribution.get("campaigns")) if campaign_key(row)}
+        selection = mapping(attribution.get("campaign_selection"))
+        goal_report = mapping(audit.get("metrika_goals"))
         goal_rows = defaultdict(list)
-        for goal in goal_report.get("goals", []):
-            goal_rows[campaign_key(goal)].append(goal)
+        for goal in records(goal_report.get("goals")):
+            key = campaign_key(goal)
+            if key:
+                goal_rows[key].append(goal)
 
         lines.extend([f"## {_PRODUCTS.get(project, project)}", "",
-                      f'Кампаний с показами в сохранённой выборке — {len(data)}. '
+                      f'Кампаний с показами в сохранённой выборке — {number(len(data) if delivered_count is not None else None)}. '
                       f'Состояние аудита — {label(case.get("status"))}.', ""])
-        currencies = {}
-        for row in data:
+
+        def currency_for(row):
             key = campaign_key(row)
             cfg = campaign_config.get((project, *key), {})
-            currency = (campaigns.get(key, {}).get("spend") or {}).get("currency") or cfg.get("currency")
-            currencies.setdefault(currency, []).append(row)
+            return mapping(campaigns.get(key, {}).get("spend")).get("currency") or cfg.get("currency")
+
+        currencies = {}
+        for row in data:
+            currencies.setdefault(currency_for(row), []).append(row)
         total_rows = []
         for currency, subset in sorted(currencies.items(), key=lambda entry: entry[0] or ""):
-            cost = sum(Decimal(row["cost"]) for row in subset) if currency else None
-            impressions = sum(row["impressions"] for row in subset)
-            clicks = sum(row["clicks"] for row in subset)
-            total_rows.append([currency or "Валюта не указана", money(cost, currency), impressions, clicks,
+            cost = sum_known(subset, "cost") if currency else None
+            impressions, clicks = (sum_known(subset, key) for key in ("impressions", "clicks"))
+            total_rows.append([currency or "Валюта не указана", money(cost, currency), number(impressions), number(clicks),
                                pct(divide(clicks, impressions)), money(divide(cost, clicks), currency)])
         if len(total_rows) > 1:
-            impressions = sum(row["impressions"] for row in data)
-            clicks = sum(row["clicks"] for row in data)
-            total_rows.insert(0, ["Итого по трафику", "—", impressions, clicks, pct(divide(clicks, impressions)), "—"])
+            impressions, clicks = (sum_known(data, key) for key in ("impressions", "clicks"))
+            total_rows.insert(0, ["Итого по трафику", _NO_DATA, number(impressions), number(clicks),
+                                  pct(divide(clicks, impressions)), _NO_DATA])
         if total_rows:
-            lines.extend(["Показатели Директа по сохранённой выборке кампаний.", "", table(["Валюта", "Расходы", "Показы", "Клики", "CTR", "CPC"], total_rows), ""])
+            lines.extend(["Показатели Директа по сохранённой выборке кампаний.", "",
+                          table(["Валюта", "Расходы", "Показы", "Клики", "CTR", "CPC"], total_rows), ""])
 
         crm_headers = ["Область CRM", "Валовые", "Квалифицированные", "Доля квалиф.", "CPL", "Стоимость квалиф."]
         lines.extend([table(crm_headers, [
-            ["Все лиды продукта в CRM", *crm_cells(audit.get("quality") or {})],
-            ["Выбранные рекламные кампании", *crm_cells(selection.get("quality") or {})],
+            ["Все лиды продукта в CRM", *crm_cells(mapping(audit.get("quality")))],
+            ["Выбранные рекламные кампании", *crm_cells(mapping(selection.get("quality")))],
         ]), ""])
 
-        rows = []
-        for row in data:
-            key = campaign_key(row)
+        rows, detailed = [], []
+        delivery_by_campaign = {campaign_key(row): row for row in data}
+        report_keys = delivery_by_campaign.keys() | campaigns.keys() | goal_rows.keys()
+        for key in sorted(report_keys):
+            row = delivery_by_campaign.get(key, {})
             cfg = campaign_config.get((project, *key), {})
             crm = campaigns.get(key, {})
-            currency = (crm.get("spend") or {}).get("currency") or cfg.get("currency")
-            cov = crm.get("metrika_coverage") or cfg.get("metrika_coverage")
+            currency = currency_for(row) if row else None
+            cov = mapping(crm.get("metrika_coverage")) or mapping(cfg.get("metrika_coverage"))
             goals = goal_rows[key]
-            rows.append([*key, money(row["cost"], currency), row["impressions"], row["clicks"],
-                         pct(divide(row["clicks"], row["impressions"])),
-                         money(divide(row["cost"], row["clicks"]), currency),
-                         "см. ниже" if any(goal["group"] == "direct_conversions" for goal in goals) else "—",
-                         "см. ниже" if any(goal["group"] == "deals" for goal in goals) else "—",
+            cost, impressions, clicks = (row.get(field) for field in ("cost", "impressions", "clicks"))
+            rows.append([*key, money(cost, currency), number(impressions), number(clicks),
+                         pct(divide(clicks, impressions)), money(divide(cost, clicks), currency),
+                         "см. ниже" if any(goal.get("group") == "direct_conversions" for goal in goals) else _NO_DATA,
+                         "см. ниже" if any(goal.get("group") == "deals" for goal in goals) else _NO_DATA,
                          *crm_cells(crm), label(crm.get("cost_status")), reasons(cov)])
+            values = [goal_display(goals, group) for group in ("direct_conversions", "deals")]
+            if values != [_NO_DATA, _NO_DATA]:
+                detailed.append([*key, *values])
         if rows:
             lines.extend(["### Кампании", "", table([
                 "Кабинет", "Кампания", "Расходы", "Показы", "Клики", "CTR", "CPC",
                 "Прямые цели", "Сделки", "Валовые CRM", "Квалиф. CRM", "Доля квалиф.",
                 "CPL", "Стоимость квалиф.", "Статус CPL", "Покрытие Метрики",
             ], rows), ""])
-        detailed = []
-        for row in data:
-            key = campaign_key(row)
-            goals = goal_rows[key]
-            values = [goal_display(goals, group) for group in ("direct_conversions", "deals")]
-            if values != ["—", "—"]:
-                detailed.append([*key, *values])
         lines.extend(["### Прямые цели и переходы в сделки", ""])
         if detailed:
             lines.extend(["Формат значения — счётчик/цель · область: достижения.", "",
                           table(["Кабинет", "Кампания", "Прямые конверсии", "Переходы в сделки"], detailed), ""])
         else:
-            lines.extend(["В сохранённых результатах нет раздельных показателей этих групп.", ""])
+            lines.extend([_NO_DATA, ""])
 
-        coverage = audit.get("coverage", {})
-        statuses = coverage.get("ad_sources") or case.get("sources") or {}
+        coverage = mapping(audit.get("coverage"))
+        statuses = mapping(coverage.get("ad_sources")) or mapping(case.get("sources"))
         lines.extend(["### Ограничения", "", "- " + (
             ", ".join(f"{name}: {label(status)}" for name, status in statuses.items())
             if statuses else "Отчёт по источникам отсутствует."
         ), f'- Цели Метрики — {label(goal_report.get("status") or case.get("goals"))}. '
            f'Атрибуция кампаний — {label(selection.get("attribution_status"))}.'])
+        if ignored_audit:
+            lines.append("- Отчёт CRM пропущен из-за несовпадения продукта или периода.")
+        elif audit and any(not audit.get(key) for key in _PERIOD_KEYS):
+            lines.append("- В отчёте CRM границы периода указаны не полностью.")
         if attribution.get("advertising_without_campaign") is not None:
             lines.append(f'- Рекламных лидов без подтверждённой кампании — {attribution["advertising_without_campaign"]}.')
         if audit.get("exported_at"):
             lines.append(f'- Дата опубликованного среза CRM — {audit["exported_at"]}.')
-        if coverage.get("source_failures"):
-            failures = Counter(row["error"] for row in coverage["source_failures"])
+        failures = Counter(row.get("error", "причина не указана") for row in records(coverage.get("source_failures")))
+        if failures:
             lines.append("- Ошибки чтения — " + ", ".join(f"{name}: {count}" for name, count in failures.items()) + ".")
         lines.append("")
     return "\n".join(lines)
@@ -281,16 +345,17 @@ def main():
     directory = args.directory
     try:
         private_dir(directory)
-        summary, delivery, config = (_state_json(directory / name) for name in
-                                     ("summary.json", "delivery.json", "crm-config.json"))
-        audits = {}
-        for project in sorted(summary["cases"]):
-            if not project.replace("-", "").replace("_", "").isalnum():
-                raise CRMError("В сводке найден некорректный код продукта.")
-            path = directory / f"audit-{project}.json"
-            if path.exists() or path.is_symlink():
-                audits[project] = _state_json(path)
-        report = as_html(render(summary, delivery, config, audits))
+        files = ("summary.json", "delivery.json", "crm-config.json")
+        absent, inputs = [], {}
+        for name in files:
+            try:
+                inputs[name] = mapping(_state_json(directory / name))
+            except FileNotFoundError:
+                inputs[name] = {}
+                absent.append(name)
+        audits = {path.stem.removeprefix("audit-"): mapping(_state_json(path))
+                  for path in sorted(directory.glob("audit-*.json"))}
+        report = as_html(render(*(inputs[name] for name in files), audits, missing_files=absent))
         output = directory / "report-ru.html"
         fd, draft = tempfile.mkstemp(prefix=".report-", dir=directory)
         try:
@@ -302,7 +367,9 @@ def main():
         print(f"Закрытый отчёт: {output}")
     except CRMError as exc:
         sys.exit(str(exc))
-    except (OSError, ValueError, KeyError, TypeError) as exc:
+    except KeyError as exc:
+        sys.exit(f"Отчёт не сформирован. Не удалось прочитать поле {exc}.")
+    except (OSError, ValueError, TypeError) as exc:
         sys.exit(f"Отчёт не сформирован ({type(exc).__name__}). Проверьте сохранённые файлы.")
 
 
