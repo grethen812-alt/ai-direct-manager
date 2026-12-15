@@ -5,6 +5,7 @@ import asyncio
 import json
 import re
 import sys
+import unicodedata
 from collections import Counter
 from pathlib import Path
 
@@ -18,21 +19,72 @@ from crm_sheets import Settings, read_crm_snapshot
 from crm_stage_rules import activate, apply_rules, publish_version, read_rules, rules_from_config
 
 
-def approved_update(config, observed, approvals, expected):
+_WORDS = re.compile(r"[^\W_]+")
+_LATIN = re.compile(r"[A-Za-zÇĞİÖŞÜçğıöşü]")
+_CYRILLIC = re.compile(r"[\u0400-\u052f]")
+
+
+def stage_candidates(label, originals):
+    """Compare words only. Accept an extra suffix only when separated and written in Latin script."""
+    wanted = [word.casefold() for word in _WORDS.findall(unicodedata.normalize("NFC", label))]
+    if not wanted:
+        return []
+    matches = []
+    for original in originals:
+        text = unicodedata.normalize("NFC", original)
+        words = list(_WORDS.finditer(text))
+        if [word.group().casefold() for word in words[:len(wanted)]] != wanted:
+            continue
+        if len(words) == len(wanted):
+            matches.append(original)
+            continue
+        end = words[len(wanted) - 1].end()
+        next_start = words[len(wanted)].start()
+        separator = text[end:next_start]
+        suffix = text[next_start:]
+        if separator and _LATIN.search(suffix) and not _CYRILLIC.search(suffix):
+            matches.append(original)
+    return matches
+
+
+def approval_diagnostics(observed, approvals):
+    originals = {row["stage"]: row["lead_count"] for row in observed["unknown"]}
+    entries = []
+    for item in approvals:
+        label = item["stage"]
+        if "exact_stage" in item:
+            candidates = [item["exact_stage"]] if item["exact_stage"] in originals else []
+        else:
+            candidates = stage_candidates(label, originals)
+        old_candidates = [stage for stage in originals if stage.strip() == label or (
+            stage.strip().startswith(label) and stage.strip()[len(label):].lstrip().startswith("/")
+        )]
+        entries.append({"stage": label, "candidates": sorted(candidates), "previous_candidates": sorted(old_candidates)})
+    uses = Counter(row["candidates"][0] for row in entries if len(row["candidates"]) == 1)
+    for row in entries:
+        candidates = row["candidates"]
+        if not candidates:
+            row["status"] = "missing"
+        elif len(candidates) > 1 or uses[candidates[0]] != 1:
+            row["status"] = "ambiguous"
+        else:
+            row["status"] = "matched"
+    matched = {row["candidates"][0] for row in entries if row["status"] == "matched"}
+    return {"approvals": entries, "unmapped_originals": [
+        {"stage": stage, "lead_count": originals[stage]} for stage in sorted(originals.keys() - matched)
+    ]}
+
+
+def approved_update(config, observed, approvals, expected, diagnostics):
     rules = rules_from_config(config, "stages-v1")
     updated = {**rules, "version": "stages-v2", "parent": rules["version"], "stages": dict(rules["stages"]),
                "categories": dict(rules["categories"])}
     remaining = {row["stage"]: row["lead_count"] for row in observed["unknown"]}
     counts = {"total": sum(remaining.values()), "trash": 0, "non_trash": 0,
               "unclassified": None, "conflicts": sum(row["lead_count"] for row in observed["conflicts"])}
-    for item in approvals:
+    for item, match in zip(approvals, diagnostics["approvals"], strict=True):
         label, category = item["stage"], item["category"]
-        matches = [stage for stage in remaining if stage.strip() == label or (
-            stage.strip().startswith(label) and stage.strip()[len(label):].lstrip().startswith("/")
-        )]
-        if len(matches) != 1:
-            raise CRMError("Однозначное совпадение с точной строкой из проверки стадий отсутствует.")
-        stage = matches[0]
+        stage = match["candidates"][0]
         if category is None:
             category = config["trash_category"]
             if category not in trash_categories(config):
@@ -46,7 +98,8 @@ def approved_update(config, observed, approvals, expected):
         counts["trash" if item["category"] is None else "non_trash"] += count
     counts["unclassified"] = sum(remaining.values())
     if counts != expected or remaining:
-        raise CRMError("Результат классификации расходится с согласованной контрольной выборкой.")
+        raise CRMError("Результат классификации расходится с согласованной контрольной выборкой.\n"
+                       + json.dumps({"observed": counts, "expected": expected}, ensure_ascii=False, indent=2))
     return rules, updated, counts
 
 
@@ -75,7 +128,15 @@ async def recount(directory, source_directory, source_version, rules_directory, 
         if (old_review_counts(saved["unknown"]) != old_review_counts(before["unknown"])
                 or saved["conflicts"] != before["conflicts"]):
             raise CRMError("Список стадий изменился. Обновите офлайн-инвентаризацию и проверьте точные значения.")
-        base, rules, control = approved_update(config, before, approved["approvals"], approved["expected"])
+        diagnostics = approval_diagnostics(before, approved["approvals"])
+        diagnostic_path = directory / "crm-stage-approval-diagnostics.json"
+        _save_json(diagnostic_path, {"period": period.as_dict(), **diagnostics})
+        unresolved = [row for row in diagnostics["approvals"] if row["status"] != "matched"]
+        if unresolved or diagnostics["unmapped_originals"]:
+            problems = {"unresolved": unresolved, "unmapped_originals": diagnostics["unmapped_originals"]}
+            raise CRMError("Проверьте точные строки в crm-stage-approval-diagnostics.json.\n"
+                           + json.dumps(problems, ensure_ascii=False, indent=2))
+        base, rules, control = approved_update(config, before, approved["approvals"], approved["expected"], diagnostics)
     else:
         private_dir(rules_directory)
         rules, _ = read_rules(rules_directory, version, use_active=True)
@@ -102,6 +163,9 @@ async def recount(directory, source_directory, source_version, rules_directory, 
         "period": period.as_dict(), "snapshot_id": manifest[0]["snapshot_id"], **after,
     })
     if approved is not None:
+        output["previously_unresolved"] = [
+            row["stage"] for row in diagnostics["approvals"] if len(row["previous_candidates"]) != 1
+        ]
         activate(rules_directory, rules["version"])
     return {key: value for key, value in output.items() if key != "products"}
 

@@ -13,21 +13,42 @@ from crm_leads import CRMError, LEADS, parsed_leads
 from crm_metrika_discover import _save_json, _state_json
 from crm_month_inventory import stage_review
 from crm_sheets import Settings
-from crm_stage_recount import recount
+from crm_stage_recount import approval_diagnostics, recount
 from crm_stage_rules import activate, apply_rules, publish_version, read_rules
 from test_crm_sheets import Fixture, fixture_config, lead
 from zoneinfo import ZoneInfo
 
 
 class StageRulesTest(unittest.IsolatedAsyncioTestCase):
+    def test_approval_diagnostics_reject_ambiguity_and_allow_explicit_exact_keys(self):
+        first = "  (Пример) Строка!\u00a0/ Türkçe. "
+        second = "(Пример) Строка | Başka çeviri"
+        third = "(Пример) Строка совсем другая"
+        observed = {"unknown": [{"stage": value, "lead_count": 1} for value in (first, second, third)]}
+        approval = {"stage": "(Пример) строка", "category": None}
+        result = approval_diagnostics(observed, [approval])
+        self.assertEqual(result["approvals"][0]["status"], "ambiguous")
+        self.assertEqual(result["approvals"][0]["candidates"], [first, second])
+        result = approval_diagnostics(observed, [{**approval, "exact_stage": first}])
+        self.assertEqual(result["approvals"][0]["status"], "matched")
+        self.assertEqual(result["approvals"][0]["candidates"], [first])
+        result = approval_diagnostics(observed, [approval, {**approval, "exact_stage": first},
+                                                {"stage": "Нет такой строки", "exact_stage": first}])
+        self.assertEqual([row["status"] for row in result["approvals"]], ["ambiguous", "ambiguous", "ambiguous"])
+        result = approval_diagnostics(observed, [{**approval, "exact_stage": first.strip()}])
+        self.assertEqual(result["approvals"][0]["status"], "missing")
+
     async def test_recount_verifies_actual_checkpoint_and_keeps_history(self):
         period = month_period(2026, 9)
         cfg = fixture_config()
         names = ["Сценарий А", "Сценарий Б", "Сценарий В", "Сценарий Г", "Сценарий Д",
                  "Сценарий Е", "Сценарий Ж", "Сценарий З", "Сценарий И"]
         samples = [313, 1, 1, 1, 1, 7, 7, 7, 7]
-        rows = [lead(f"id-{index}-{number}", f" {name} / Türkçe! ")
-                for index, (name, size) in enumerate(zip(names, samples)) for number in range(size)]
+        originals = [f" {name} / Türkçe! " for name in names]
+        originals[1] = " Сценарий\u00a0Б! — Türkçe açıklama. "
+        originals[2] = "Сценарий В\nTürkçe açıklama"
+        rows = [lead(f"id-{index}-{number}", name)
+                for index, (name, size) in enumerate(zip(originals, samples)) for number in range(size)]
         for row in rows:
             row[1] = period.start.isoformat()
         fixture = Fixture()
@@ -70,6 +91,7 @@ class StageRulesTest(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(versions.exists())
                 result = await recount(folder, sources, "sources-v1", versions, period, approved=approvals)
                 self.assertEqual(result["control"], approvals["expected"])
+                self.assertEqual(result["previously_unresolved"], names[1:3])
                 report = _state_json(folder / "crm-stage-recount-stages-v2.json")
                 quality = report["products"]["demo"]["quality"]
                 self.assertEqual((quality["gross_leads"], quality["trash_leads"], quality["quality_leads"],
@@ -77,6 +99,8 @@ class StageRulesTest(unittest.IsolatedAsyncioTestCase):
                                  (345, 317, 28, 0, False))
                 rules, _ = read_rules(versions, "stages-v2")
                 self.assertIn(" Сценарий А / Türkçe! ", rules["stages"])
+                self.assertIn(originals[1], rules["stages"])
+                self.assertIn(originals[2], rules["stages"])
                 updated = {**rules, "version": "stages-v3", "parent": "stages-v2",
                            "categories": {**rules["categories"], "new-5": {"label": "New name", "trash": True}}}
                 publish_version(versions, cfg, updated)
