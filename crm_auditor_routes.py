@@ -22,6 +22,7 @@ from crm_leads import CRMError, _day, validate_config
 from crm_metrika_discover import _save_json, _state_json, discover
 from crm_metrika_goals import DEFAULT_FILE, build_dictionary, stage_approvals
 from crm_metrika_review import review, review_signature
+from crm_metrika_route_evidence import assess_pairs, campaign_start_dates, finding_index
 from crm_metrika_verify import allowed_campaigns, candidate_rows, credentials
 from crm_network import RETRY_DELAYS
 from crm_sheets import Settings, _CONFIG_ENV, _GOAL_DICTIONARY_ENV
@@ -96,11 +97,10 @@ def goal_approval(report, approvals):
     return approved
 
 
-def compile_routes(raw, config, rows, evidence, start, end, approvals):
+def compile_routes(raw, config, rows, evidence, start, end, approvals, *, campaign_starts=None):
     approved = goal_approval(evidence, approvals)
-    proof = {(row["product"], row["account"], row["campaign_id"], row["domain"], row["path"]):
-             {item["counter_id"] for item in row["evidence"] if item.get("visits") is True}
-             for row in evidence["findings"]}
+    findings = finding_index(evidence)
+    campaign_starts = campaign_starts or {}
     scopes = {name: raw["scopes"][name] for name in raw["profiles"]["auditor-direct-next"]}
     if any(scope["counters"] or "landing" in scope for scope in scopes.values()):
         raise CRMError("Исходный профиль расширения должен содержать прямые маршруты кабинетов.")
@@ -110,54 +110,58 @@ def compile_routes(raw, config, rows, evidence, start, end, approvals):
     projects_by_campaign = Counter(item["campaign_id"] for item in config["campaigns"])
     for key, counters, pages, unresolved in rows:
         product, account, campaign = key
+        verified, reasons, pairs, observed_days = assess_pairs(
+            key, counters, pages, unresolved, evidence, findings, start, end, campaign_starts.get((account, campaign)),
+        )
+        outcome = {"status": "unavailable", "reasons": reasons, "pairs": pairs, "observable_days": observed_days,
+                   "routes": []}
+        outcomes[key] = outcome
         if projects_by_campaign[str(campaign)] > 1:
-            status = "shared_campaign_needs_review"
-        elif not counters or not pages or unresolved:
-            status = "missing_or_unresolved_candidates"
-        elif 2 * len(pages) >= _MAX_FILTER_CONDITIONS - 1:
-            status = "too_many_pages_for_crm"
-        elif any(not set(counters) <= proof.get((*key, *page), set()) for page in pages):
-            status = "no_complete_visit_evidence"
+            outcome["reasons"]["shared_campaign"] = 1
+            continue
+        if not verified:
+            continue
+        # A filter must also have room for a ClientID condition during CRM attribution.
+        batch_size = (_MAX_FILTER_CONDITIONS - 2) // 2
+        for (counter, zone), locations in sorted(verified.items()):
+            ref = f"counter-{counter}"
+            registry["counters"][ref] = {"id": counter, "token_env": _TOKEN_REF}
+            for offset in range(0, len(locations), batch_size):
+                route = f"verified-{campaign}-{counter}-{offset // batch_size + 1}"
+                registry["landings"][route] = {
+                    "product": product, "entry_pages": [{"domain": domain, "path": path}
+                                                       for domain, path in locations[offset:offset + batch_size]],
+                }
+                scopes[route] = {"account": account, "campaign_ids": [campaign], "landing": route,
+                                 "valid_from": start.isoformat(), "valid_to": end.isoformat(),
+                                 "counters": {ref: approved.get(counter, [])}}
+                registry["profiles"][_PROFILE].append(route)
+                outcome["routes"].append({"scope": route, "timezone": zone})
+        complete_goals = all(str(counter) in approvals and
+                             {str(g["id"]) for g in evidence["access"][str(counter)]["goals"]} == approvals[str(counter)].keys()
+                             for counter, _ in verified)
+        if unresolved or any(pair["authorization_basis"] is None for pair in pairs):
+            outcome["status"] = "partial"
+        elif not complete_goals:
+            outcome["status"] = "goal_list_unavailable"
         else:
-            zones = {evidence["access"].get(str(counter), {}).get("time_zone_name") for counter in counters}
-            if len(zones) != 1 or None in zones:
-                status = "counter_timezone_unresolved"
-            else:
-                zone = zones.pop()
-                try:
-                    ZoneInfo(zone)
-                except (TypeError, ValueError, ZoneInfoNotFoundError):
-                    status = "counter_timezone_unresolved"
-                else:
-                    route = f"verified-{campaign}"
-                    counters_by_ref = {}
-                    for counter in counters:
-                        ref = f"counter-{counter}"
-                        registry["counters"][ref] = {"id": counter, "token_env": _TOKEN_REF}
-                        counters_by_ref[ref] = approved.get(counter, [])
-                    registry["landings"][route] = {
-                        "product": product, "entry_pages": [{"domain": domain, "path": path} for domain, path in pages],
-                    }
-                    scopes[route] = {"account": account, "campaign_ids": [campaign], "landing": route,
-                                     "valid_from": start.isoformat(), "valid_to": end.isoformat(),
-                                     "counters": counters_by_ref}
-                    registry["profiles"][_PROFILE].append(route)
-                    complete_goals = all(
-                        str(counter) in approvals and
-                        {str(g["id"]) for g in evidence["access"][str(counter)]["goals"]} == approvals[str(counter)].keys()
-                        for counter in counters
-                    )
-                    outcomes[key] = {"scope": route, "zone": zone,
-                                     "status": "ready" if complete_goals else "goal_list_unavailable"}
-                    continue
-        outcomes[key] = {"status": status}
+            outcome["status"] = "ready"
     campaigns = []
     for item in config["campaigns"]:
-        item = {key: value for key, value in item.items() if key not in {"metrika_scope", "metrika_timezone"}}
-        outcome = outcomes.get((item["project"], item["account"], int(item["campaign_id"])), {})
-        if "scope" in outcome:
-            item.update(metrika_scope=outcome["scope"], metrika_timezone=outcome["zone"])
+        item = {key: value for key, value in item.items()
+                if key not in {"metrika_scope", "metrika_timezone", "metrika_routes", "metrika_coverage"}}
+        outcome = outcomes.get((item["project"], item["account"], int(item["campaign_id"])))
+        item["metrika_coverage"] = (
+            {key: outcome[key] for key in ("status", "reasons")} if outcome is not None
+            else {"status": "unavailable", "reasons": {"campaign_not_observed": 1}}
+        )
+        if outcome and outcome["routes"]:
+            item["metrika_routes"] = outcome["routes"]
         campaigns.append(item)
+    # The registry schema needs nonempty catalogs even in a Direct-only copy.
+    if not registry["counters"]:
+        registry["counters"] = raw.get("counters", {})
+        registry["landings"] = raw.get("landings", {})
     return registry, validate_config({**config, "campaigns": campaigns}), outcomes
 
 
@@ -277,12 +281,21 @@ def main():
                 approvals, goal_dictionary = stage_approvals(previous, evidence, current, snapshot)
                 if args.goal_dictionary is None:
                     _save_json(path, goal_dictionary)
-            registry, config, outcomes = compile_routes(raw, settings.config, rows, evidence, start, end, approvals)
-            if not registry["counters"]:
-                raise CRMError("Подтверждённых маршрутов пока нет. Проверьте закрытые результаты.")
+            catalog_path = Path(os.environ[REGISTRY_ENV]).with_name("campaign-catalog.json")
+            catalog = _state_json(catalog_path) if catalog_path.exists() else {}
+            registry, config, outcomes = compile_routes(
+                raw, settings.config, rows, evidence, start, end, approvals,
+                campaign_starts=campaign_start_dates(snapshot, catalog),
+            )
             build = publish_build(output, root, registry, config, exports, environment, outcomes, approvals, start, end,
                                   goal_dictionary=goal_dictionary)
             print("Покрытие:", dict(Counter(item["status"] for item in outcomes.values())))
+            reasons = Counter()
+            for item in outcomes.values():
+                reasons.update(item["reasons"])
+            print("Причины покрытия:", dict(reasons))
+            print("Кампаний без сохранённой даты старта:",
+                  sum(item["observable_days"] is None for item in outcomes.values()))
             print("Проверенная копия профиля и CRM:", build)
     except CRMError as exc:
         sys.exit(str(exc))

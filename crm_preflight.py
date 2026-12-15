@@ -19,7 +19,7 @@ from zoneinfo import ZoneInfo
 import certifi
 import httpx
 
-from crm_ad_sources import _scope_campaigns
+from crm_ad_sources import metrika_route_specs, _scope_campaigns
 from crm_leads import (
     CRMError, DECIMAL, LEADS, MANIFEST, _day, automatic_source_channel, evidence_only_source,
     parse_manifest, parsed_leads, review_ref, rule_for_source, source_marker_channel, source_rule_index,
@@ -313,7 +313,7 @@ async def review_sources(args, env, *, transport=None):
             "diagnostic": data["diagnostic"]}
 
 
-async def check_services(settings, projects, day, *, transport=None):
+async def check_services(settings, projects, day, *, transport=None, include_roistat=True):
     results = {}
     configured_projects = set(settings.config["projects"].values())
     for project in projects:
@@ -330,8 +330,10 @@ async def check_services(settings, projects, day, *, transport=None):
             for items in groups.values():
                 for item in items:
                     expected += 1
-                    if "metrika_scope" in item:
-                        routes.setdefault(item["metrika_scope"], set()).add(int(item["campaign_id"]))
+                    for route in metrika_route_specs(item):
+                        scope = settings.registry.scopes[route["scope"]]
+                        if scope.valid_from <= day <= scope.valid_to:
+                            routes.setdefault(route["scope"], set()).add(int(item["campaign_id"]))
         verified = 0
         for name, ids in routes.items():
             scope = settings.registry.scopes[name]
@@ -348,10 +350,11 @@ async def check_services(settings, projects, day, *, transport=None):
             except Exception:
                 continue
             verified += 1
-        roistat = await _roistat_visits(settings, project, day, day, ZoneInfo("Europe/Moscow"), transport)
+        roistat = (await _roistat_visits(settings, project, day, day, ZoneInfo("Europe/Moscow"), transport)
+                   if include_roistat else {"status": "deferred"})
         results[project] = {
             "crm": "configured", "direct_campaigns": expected,
-            "metrika_campaigns": sum(map(len, routes.values())),
+            "metrika_campaigns": len(set().union(*routes.values())),
             "metrika_scopes": len(routes), "metrika_verified": verified, "roistat": roistat["status"],
         }
     return results
@@ -376,6 +379,7 @@ def main():
     services = commands.add_parser("services")
     services.add_argument("--project", action="append", required=True)
     services.add_argument("--day", type=_day, default=date.today())
+    services.add_argument("--without-roistat", action="store_true")
     review = commands.add_parser("review-sources")
     review.add_argument("--sheet-id", required=True)
     review.add_argument("--rows", type=int, required=True)
@@ -407,7 +411,8 @@ def main():
             if args.progress:
                 print("[CRM] Проверка завершена.", flush=True)
         elif args.command == "services":
-            result = asyncio.run(check_services(Settings.from_env(os.environ), args.project, args.day))
+            result = asyncio.run(check_services(Settings.from_env(os.environ), args.project, args.day,
+                                                include_roistat=not args.without_roistat))
         elif args.command == "review-sources":
             result = asyncio.run(review_sources(args, os.environ))
         else:

@@ -11,7 +11,7 @@ import stat
 import sys
 import tempfile
 from collections import Counter, defaultdict
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from hashlib import sha256
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -129,7 +129,7 @@ async def discovery_for_scope(scope, items, transport, progress=None, *, active_
         url = f"{_DIRECT}/v501/campaigns"
         async with _http_client(url, headers, operation="get", transport=transport, direct_campaigns=batch) as client:
             params = {
-                "FieldNames": ["Id", "Type", "State"], "SelectionCriteria": {"Ids": batch},
+                "FieldNames": ["Id", "Type", "State", "StartDate"], "SelectionCriteria": {"Ids": batch},
                 **{field: ["CounterIds", "BiddingStrategy"] + (
                     ["PriorityGoals"] if name != "CpmBannerCampaign" else []
                 ) for name, field in _COUNTER_FIELDS.items()},
@@ -145,6 +145,8 @@ async def discovery_for_scope(scope, items, transport, progress=None, *, active_
         for row in rows:
             entry = entries[row["Id"]]
             entry.update(state=row["State"], type=row["Type"], **_campaign_goal_metadata(row))
+            if row.get("StartDate"):
+                entry["start_date"] = date.fromisoformat(row["StartDate"]).isoformat()
             for name in _COUNTER_FIELDS:
                 details = row.get(name) or {}
                 for counter_id in (details.get("CounterIds") or {}).get("Items", []):
@@ -419,7 +421,7 @@ async def audit_candidates(config, registry, project, start, end, selected, tran
     except ValueError:
         return {"status": "unavailable", "campaigns": []}
     tasks = {
-        name: [item for item in items if "metrika_scope" not in item
+        name: [item for item in items if not {"metrika_scope", "metrika_routes", "metrika_coverage"} & item.keys()
                and (item["account"], item["campaign_id"]) in selected]
         for name, items in groups.items()
     }

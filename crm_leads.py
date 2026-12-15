@@ -80,8 +80,12 @@ _CAMPAIGN = _CONFIG_SCHEMA["properties"]["campaigns"]["items"]
 _CAMPAIGN["properties"].update(
     direct_scope=_ALIAS, metrika_scope=_ALIAS,
     metrika_timezone=_TEXT, currency={"type": "string", "pattern": r"^[A-Z]{3}\Z"},
+    metrika_routes=_array(_object(scope=_ALIAS, timezone=_TEXT), minimum=1),
+    metrika_coverage=_object(status={"enum": ["ready", "partial", "unavailable", "goal_list_unavailable"]},
+                             reasons=_mapping({"type": "integer", "minimum": 1})),
 )
 _CAMPAIGN["dependentRequired"] = {"metrika_scope": ["metrika_timezone"]}
+_CAMPAIGN["not"] = {"required": ["metrika_scope", "metrika_routes"]}
 _CONFIG_SCHEMA["properties"]["visit_lookback_days"] = {"type": "integer", "minimum": 1, "maximum": 30}
 _CONFIG_SCHEMA["properties"]["source_marker_policy"] = {"const": AUTOMATIC_SOURCE_POLICY}
 _CONFIG_SCHEMA["properties"]["roistat_projects"] = _mapping(_object(
@@ -143,11 +147,17 @@ def validate_config(config):
     ):
         raise CRMError(_FORMAT)
     for item in config["campaigns"]:
+        routes = item.get("metrika_routes", ())
+        if len({route["scope"] for route in routes}) != len(routes):
+            raise CRMError(_FORMAT)
+        zones = [route["timezone"] for route in routes]
         if "metrika_timezone" in item:
-            try:
-                ZoneInfo(item["metrika_timezone"])
-            except (ValueError, ZoneInfoNotFoundError):
-                raise CRMError(_FORMAT) from None
+            zones.append(item["metrika_timezone"])
+        try:
+            for zone in zones:
+                ZoneInfo(zone)
+        except (ValueError, ZoneInfoNotFoundError):
+            raise CRMError(_FORMAT) from None
     return config
 
 
@@ -443,25 +453,37 @@ def lead_report(config, manifest_data, leads, sources, review_key, *, project, d
     aggregated = []
     for account, campaign in sorted(sources.selected):
         counts = campaign_counts[account, campaign]
-        metrics = _metrics(counts, partial=evidence_uncertain, gross_uncertain=evidence_uncertain)
+        route_coverage = sources.metrika_coverage.get((account, campaign))
+        uncertain = evidence_uncertain
+        if route_coverage is not None:
+            uncertain = sources.status["utm"] != "available" or route_coverage["status"] in {"partial", "unavailable"}
+        metrics = _metrics(counts, partial=uncertain, gross_uncertain=uncertain)
         spend = spend_by_campaign.get((account, campaign))
         cost_status = _cost_status(metrics, spend, complete_attribution)
         ads = [
-            {"ad_id": ad, **_metrics(ad_values, partial=evidence_uncertain, gross_uncertain=evidence_uncertain)}
+            {"ad_id": ad, **_metrics(ad_values, partial=uncertain, gross_uncertain=uncertain)}
             for (ad_account, ad_campaign, ad), ad_values in sorted(ad_counts.items())
             if (ad_account, ad_campaign) == (account, campaign)
         ]
         aggregated.append({
             "account": account, "campaign_id": campaign, "state": sources.selected[account, campaign],
             **metrics, "ads": ads,
+            **({"metrika_coverage": route_coverage,
+                "confirmed_leads_observed": {key: counts[key] or None
+                                             for key in ("gross_leads", "qualified_leads", "trash_leads")}}
+               if route_coverage is not None else {}),
             "spend": {key: spend[key] for key in ("amount", "currency", "vat")} if spend is not None else None,
             "cost_status": cost_status,
             "without_ad": (counts["gross_leads"] - sum(ad["gross_leads"] for ad in ads)
-                           if campaign_evidence_available else None),
+                           if not uncertain else None),
         })
     selection_metrics = None
     if sources.selection_status == "verified":
         selection_metrics = _metrics(selected_totals, partial=evidence_uncertain, gross_uncertain=evidence_uncertain)
+        if sources.metrika_coverage:
+            selection_metrics["confirmed_leads_observed"] = {
+                key: selected_totals[key] or None for key in ("gross_leads", "qualified_leads", "trash_leads")
+            }
         spend = None
         cost_status = "no_campaigns"
         if sources.selected:

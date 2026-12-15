@@ -44,6 +44,7 @@ class AdSources:
     selection_mode: str = "active"
     selection_status: str = "not_configured"
     selected: dict = field(default_factory=dict)
+    metrika_coverage: dict = field(default_factory=dict)
 
 
 def _values_from_url(url):
@@ -58,6 +59,12 @@ def _landing_allowed(scope, url):
         and (not scope.entry_urls or url in scope.entry_urls)
         and (not scope.entry_pages or (parsed.hostname, parsed.path) in scope.entry_pages)
     )
+
+
+def metrika_route_specs(item):
+    if "metrika_scope" in item:
+        return ({"scope": item["metrika_scope"], "timezone": item["metrika_timezone"]},)
+    return item.get("metrika_routes", ())
 
 
 def _scope_campaigns(config, registry, project, start, end):
@@ -77,13 +84,11 @@ def _scope_campaigns(config, registry, project, start, end):
         if (scope.client_id, campaign) in seen:
             raise ValueError
         seen.add((scope.client_id, campaign))
-        metrika_name = item.get("metrika_scope")
-        if metrika_name:
-            metrika_scope = registry.scopes.get(metrika_name)
+        for route in metrika_route_specs(item):
+            metrika_scope = registry.scopes.get(route["scope"])
             if (
                 metrika_scope is None or metrika_scope.product != project or campaign not in metrika_scope.campaign_ids
                 or metrika_scope.client_id != scope.client_id or not metrika_scope.counters
-                or not metrika_scope.valid_from <= start <= end <= metrika_scope.valid_to
             ):
                 raise ValueError
         grouped[name].append(item)
@@ -153,7 +158,7 @@ async def _campaign_states(scope, items, transport, *, strategy_metadata=None):
 
 async def _campaign_costs(scope, items, start, end, transport):
     ids = sorted(int(item["campaign_id"]) for item in items)
-    costs = dict.fromkeys(map(str, ids), Decimal(0))
+    costs = defaultdict(Decimal)
     headers = _direct_headers(scope)
     for offset in range(0, len(ids), MAX_ROWS):
         batch = ids[offset:offset + MAX_ROWS]
@@ -182,7 +187,7 @@ async def _campaign_costs(scope, items, start, end, transport):
         (item["account"], item["campaign_id"]): {
             "amount": str(costs[item["campaign_id"]]), "currency": item.get("currency"), "vat": "included",
         }
-        for item in items
+        for item in items if item["campaign_id"] in costs
     }
 
 
@@ -428,29 +433,42 @@ async def collect_ad_sources(config, registry, leads, *, project, start, end, zo
             except Exception:
                 utm_ok = False
         for item in items:
-            if "metrika_scope" not in item:
-                continue
-            visit_configured = True
-            try:
-                for by_roistat, keys in ((False, candidates), (True, roistat_candidates)):
-                    visits.extend(await _visit_evidence(
-                        registry.scopes[item["metrika_scope"]], item, keys, start, end,
-                        config.get("visit_lookback_days", 7), zone, transport, by_roistat=by_roistat,
-                    ))
-            except Exception:
-                visit_ok = False
+            key = item["account"], item["campaign_id"]
+            coverage = item.get("metrika_coverage")
+            reasons = dict(coverage["reasons"]) if coverage else {}
+            route_status = coverage["status"] if coverage else "ready"
+            for route in metrika_route_specs(item):
+                visit_configured = True
+                metrika_scope = registry.scopes[route["scope"]]
+                if not metrika_scope.valid_from <= start <= end <= metrika_scope.valid_to:
+                    reasons["period_not_fully_covered"] = reasons.get("period_not_fully_covered", 0) + 1
+                    route_status = "partial"
+                if max(start, metrika_scope.valid_from) > min(end, metrika_scope.valid_to):
+                    continue
+                try:
+                    for by_roistat, keys in ((False, candidates), (True, roistat_candidates)):
+                        visits.extend(await _visit_evidence(
+                            metrika_scope, {**item, "metrika_timezone": route["timezone"]}, keys, start, end,
+                            config.get("visit_lookback_days", 7), zone, transport, by_roistat=by_roistat,
+                        ))
+                except Exception:
+                    reasons["route_request_failed"] = reasons.get("route_request_failed", 0) + 1
+                    route_status = "partial"
+            if key in sources.selected and (coverage is not None or reasons):
+                sources.metrika_coverage[key] = {"status": route_status, "reasons": reasons}
+                if route_status in {"partial", "unavailable"}:
+                    visit_ok = False
 
     sources.status["direct_spend"] = (
         "available" if sources.selected else "no_campaigns"
-    ) if spend_ok else "incomplete"
+    ) if spend_ok and sources.spend.keys() == sources.selected.keys() else "incomplete"
     sources.status["utm"] = "available" if utm_ok else "incomplete"
-    if visit_configured:
+    if visit_configured or sources.metrika_coverage:
         sources.status["metrika"] = "available" if visit_ok else "incomplete"
     if utm_ok:
         for lead_id, row in current.items():
             for target in _utm_targets(row, catalog):
                 sources.evidence[lead_id][target].add("utm")
-    if visit_ok:
-        for lead_id, target, methods in visits:
-            sources.evidence[lead_id][target].update(methods)
+    for lead_id, target, methods in visits:
+        sources.evidence[lead_id][target].update(methods)
     return sources

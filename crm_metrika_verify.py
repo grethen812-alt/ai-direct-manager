@@ -128,7 +128,7 @@ async def token_for_counter(client, counter_id, tokens, progress):
     return None, "counter_access_unavailable" if "counter_access_unavailable" in errors else "access_denied"
 
 
-async def observed_visits(scope, campaign, counter_id, token, landing, start, end, transport):
+async def observed_visits(scope, campaign, counter_id, token, landing, start, end, transport, *, empty_is_unknown=False):
     counter = AccessCounter(counter_id, token, frozenset())
     scoped = replace(scope, campaign_ids=(campaign,), entry_urls=(), entry_pages=(landing,))
     args = report_arguments({
@@ -140,6 +140,8 @@ async def observed_visits(scope, campaign, counter_id, token, landing, start, en
     ))
     if data["sampled"] or data.get("total_rows_rounded") or data["pagination"]["next_offset"] is not None:
         raise ValueError
+    if empty_is_unknown and not data["data"]:
+        return None
     return any(row["metrics"][0] > 0 for row in data["data"])
 
 

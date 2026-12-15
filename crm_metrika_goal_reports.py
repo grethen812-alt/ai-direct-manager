@@ -5,7 +5,7 @@ import json
 
 import httpx
 
-from crm_ad_sources import _scope_campaigns
+from crm_ad_sources import _scope_campaigns, metrika_route_specs
 from crm_metrika_discover import _state_json
 from crm_network import retry_read
 from phase1_readonly import UpstreamError, _metrika_report
@@ -25,36 +25,43 @@ def campaign_goal_rows(dictionary, config, registry, project, start, end, select
             key = item["account"], item["campaign_id"]
             if key not in selected:
                 continue
-            if "metrika_scope" not in item:
-                uncovered += 1
-                continue
-            scope = registry.scopes[item["metrika_scope"]]
             context = dictionary.get("optimization", {}).get(key[0], {}).get(key[1], {})
-            for counter in scope.counters.values():
-                metadata = catalog.get(str(counter.id), {})
-                if metadata.get("status") != "observed":
-                    missing_lists += 1
+            covered = False
+            for route in metrika_route_specs(item):
+                scope = registry.scopes[route["scope"]]
+                first, last = max(start, scope.valid_from), min(end, scope.valid_to)
+                if first > last:
                     continue
-                goals = metadata.get("goals", {})
-                allowed_ids = counter.goals if counter.goals is not None else (int(key) for key in goals)
-                for goal_id in sorted(allowed_ids):
-                    goal = goals.get(str(goal_id))
-                    if not goal or goal["status"] == "not_observed" or goal["report_group"] == "excluded":
+                covered = True
+                for counter in scope.counters.values():
+                    metadata = catalog.get(str(counter.id), {})
+                    if metadata.get("status") != "observed":
+                        missing_lists += 1
                         continue
-                    value = goal["decision"] or goal["proposal"] or {}
-                    row = {"account": key[0], "campaign_id": int(key[1]), "counter_id": counter.id,
-                           "goal_id": goal_id, "group": goal["report_group"], "category": value.get("category"),
-                           "event": value.get("event"), "classification": goal["status"], "reason": goal["reason"]}
-                    if goal["status"] != "ambiguous" and value.get("category") == "predicted_quality":
-                        row.update(operator=value["operator"], threshold=value["threshold"])
-                    for name, field in (("used_for_optimization", "optimization_goal_ids"),
-                                        ("priority_goal", "priority_goal_ids")):
-                        association = context.get(field)
-                        row[name] = (
-                            None if association is None or str(goal_id) in association["unresolved"]
-                            else str(goal_id) in association["by_counter"].get(str(counter.id), ())
-                        )
-                    rows.setdefault((key, counter.id, goal_id), (scope, counter, row))
+                    goals = metadata.get("goals", {})
+                    allowed_ids = counter.goals if counter.goals is not None else (int(key) for key in goals)
+                    for goal_id in sorted(allowed_ids):
+                        goal = goals.get(str(goal_id))
+                        if not goal or goal["status"] == "not_observed" or goal["report_group"] == "excluded":
+                            continue
+                        value = goal["decision"] or goal["proposal"] or {}
+                        row = {"account": key[0], "campaign_id": int(key[1]), "counter_id": counter.id,
+                               "goal_id": goal_id, "group": goal["report_group"], "category": value.get("category"),
+                               "scope": route["scope"], "date_from": first.isoformat(), "date_to": last.isoformat(),
+                               "period_partial": first != start or last != end,
+                               "event": value.get("event"), "classification": goal["status"], "reason": goal["reason"]}
+                        if goal["status"] != "ambiguous" and value.get("category") == "predicted_quality":
+                            row.update(operator=value["operator"], threshold=value["threshold"])
+                        for name, field in (("used_for_optimization", "optimization_goal_ids"),
+                                            ("priority_goal", "priority_goal_ids")):
+                            association = context.get(field)
+                            row[name] = (
+                                None if association is None or str(goal_id) in association["unresolved"]
+                                else str(goal_id) in association["by_counter"].get(str(counter.id), ())
+                            )
+                        rows.setdefault((key, route["scope"], counter.id, goal_id), (scope, counter, row, first, last))
+            if not covered or item.get("metrika_coverage", {}).get("status") in {"partial", "unavailable"}:
+                uncovered += 1
     return rows, uncovered, missing_lists
 
 
@@ -90,21 +97,22 @@ async def collect_goal_report(path, config, registry, project, start, end, selec
         return {"status": "dictionary_or_route_unavailable"}
     result = {"status": "available" if goals else "no_goal_data",
               "dictionary_revision": dictionary.get("revision"), "unit": "goal_reaches",
-              "aggregation": "per_campaign_counter_goal_only", "lead_source": "crm",
+              "aggregation": "per_campaign_counter_goal_only", "landing_partitions_are_separate": True, "lead_source": "crm",
               "campaigns_without_route": uncovered, "campaign_counter_pairs_without_goal_list": missing_lists,
-              "goals": [{**goal, "status": "pending"} for _, _, goal in goals.values()]}
+              "goals": [{**goal, "status": "pending"} for _, _, goal, _, _ in goals.values()]}
     batches = {}
-    for entry, (scope, counter, _) in zip(result["goals"], goals.values()):
-        batches.setdefault((entry["account"], entry["campaign_id"], counter.id), []).append((scope, counter, entry))
+    for entry, (scope, counter, _, first, last) in zip(result["goals"], goals.values()):
+        key = entry["account"], entry["campaign_id"], entry["scope"], counter.id, first, last
+        batches.setdefault(key, []).append((scope, counter, entry))
 
     async def run():
-        for (_, campaign, _), batch in batches.items():
+        for (_, campaign, _, _, first, last), batch in batches.items():
             scope, counter, _ = batch[0]
             for offset in range(0, len(batch), _BATCH_SIZE):
                 entries = [entry for _, _, entry in batch[offset:offset + _BATCH_SIZE]]
                 try:
                     values = await goal_reaches(
-                        scope, counter, campaign, [item["goal_id"] for item in entries], start, end, transport,
+                        scope, counter, campaign, [item["goal_id"] for item in entries], first, last, transport,
                     )
                 except (httpx.HTTPError, UpstreamError, ValueError, OverflowError, TypeError, KeyError, asyncio.TimeoutError):
                     for entry in entries:
@@ -117,6 +125,6 @@ async def collect_goal_report(path, config, registry, project, start, end, selec
         await asyncio.wait_for(run(), timeout=deadline)
     except asyncio.TimeoutError:
         pass
-    if uncovered or missing_lists or any(row["status"] != "available" for row in result["goals"]):
+    if uncovered or missing_lists or any(row["status"] != "available" or row["period_partial"] for row in result["goals"]):
         result["status"] = "partial"
     return result

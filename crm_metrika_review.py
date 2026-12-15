@@ -161,15 +161,18 @@ async def review(allowed, rows, pilot, token, start, end, output, *, transport=N
 
         async def evidence(key, counter, page, tags):
             visits = None
+            visit_reason = "counter_unavailable"
             if access[counter]["status"] == "available":
                 try:
                     visits = await call(lambda: observed_visits(
-                        allowed[key], key[2], counter, token, page, start, end, transport),
+                        allowed[key], key[2], counter, token, page, start, end, transport, empty_is_unknown=True),
                         f"[Метрика] Визиты кампании {key[2]} / {counter}")
-                except (httpx.HTTPError, asyncio.TimeoutError, UpstreamError, ValueError, KeyError, TypeError):
-                    pass
+                except (httpx.HTTPError, asyncio.TimeoutError, UpstreamError, ValueError, KeyError, TypeError) as exc:
+                    visit_reason = type(exc).__name__
+                else:
+                    visit_reason = "empty_response" if visits is None else "observed"
             tag = "unknown" if tags is None else "found" if counter in tags else "not_seen_in_html"
-            return {"counter_id": counter, "visits": visits, "tag": tag}
+            return {"counter_id": counter, "visits": visits, "tag": tag, "visit_reason": visit_reason}
 
         async def run():
             for counter in sorted(required | pilot | set(additional_counters)):
