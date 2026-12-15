@@ -20,6 +20,7 @@ from crm_auditor_stage import candidate_plan, counter_policy, local_record, stag
 from crm_initialize import exported_token
 from crm_leads import CRMError, _day, validate_config
 from crm_metrika_discover import _save_json, _state_json, discover
+from crm_metrika_goals import stage_approvals
 from crm_metrika_review import review, review_signature
 from crm_metrika_verify import allowed_campaigns, candidate_rows, credentials
 from crm_network import RETRY_DELAYS
@@ -160,12 +161,15 @@ def compile_routes(raw, config, rows, evidence, start, end, approvals):
     return registry, validate_config({**config, "campaigns": campaigns}), outcomes
 
 
-def publish_build(output, root, raw, config, exports, environment, outcomes, approvals, start, end):
+def publish_build(output, root, raw, config, exports, environment, outcomes, approvals, start, end,
+                  *, goal_dictionary=None):
     with tempfile.TemporaryDirectory(prefix=".routes-", dir=output) as temp:
         draft = Path(temp)
         _save_json(draft / "registry.json", raw)
         _save_json(draft / "crm-config.json", config)
         _save_json(draft / "goal-approvals.json", approvals)
+        if goal_dictionary is not None:
+            _save_json(draft / "metrika-goal-dictionary.json", goal_dictionary)
         registry = Registry.from_env({**environment, REGISTRY_ENV: str(draft / "registry.json"), PROFILE_ENV: _PROFILE})
         for product in set(config["projects"].values()):
             _scope_campaigns(config, registry, product, start, end)
@@ -204,7 +208,9 @@ def main():
     parser.add_argument("--date-from", type=_day, required=True)
     parser.add_argument("--date-to", type=_day, required=True)
     parser.add_argument("--day", type=_day, default=datetime.now(_TIMEZONE).date())
-    parser.add_argument("--goal-approvals", type=Path)
+    goal_input = parser.add_mutually_exclusive_group()
+    goal_input.add_argument("--goal-approvals", type=Path)
+    goal_input.add_argument("--goal-dictionary", type=Path)
     args = parser.parse_args()
     start, end = args.date_from, args.date_to
     os.umask(0o077)
@@ -256,11 +262,16 @@ def main():
             expected = review_signature(allowed, rows, set(), current, start, end, True)
             if not evidence["complete"] or evidence.get("signature") != expected:
                 raise CRMError("Для этого периода сначала завершите сбор доказательств.")
-            approvals = _state_json(args.goal_approvals) if args.goal_approvals else {}
+            goal_dictionary = None
+            if args.goal_dictionary:
+                approvals, goal_dictionary = stage_approvals(_state_json(args.goal_dictionary), evidence, current)
+            else:
+                approvals = _state_json(args.goal_approvals) if args.goal_approvals else {}
             registry, config, outcomes = compile_routes(raw, settings.config, rows, evidence, start, end, approvals)
             if not registry["counters"]:
                 raise CRMError("Подтверждённых маршрутов пока нет. Проверьте закрытые результаты.")
-            build = publish_build(output, root, registry, config, exports, environment, outcomes, approvals, start, end)
+            build = publish_build(output, root, registry, config, exports, environment, outcomes, approvals, start, end,
+                                  goal_dictionary=goal_dictionary)
             print("Покрытие:", dict(Counter(item["status"] for item in outcomes.values())))
             print("Проверенная копия профиля и CRM:", build)
     except CRMError as exc:
