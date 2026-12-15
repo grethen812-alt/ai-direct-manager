@@ -394,7 +394,7 @@ async def _visit_evidence(scope, item, candidates, earliest, latest, lookback, c
 
 async def collect_ad_sources(config, registry, leads, *, project, start, end, zone,
                              campaign_mode="active", campaign_ids=None, transport=None, budget=48,
-                             checkpoint=None, progress=None):
+                             checkpoint=None, progress=None, delivery=None, delivery_partial=False):
     sources = AdSources(selection_mode=campaign_mode)
     if registry is None:
         if campaign_ids is not None:
@@ -409,6 +409,8 @@ async def collect_ad_sources(config, registry, leads, *, project, start, end, zo
         sources.status.update(direct_spend="scope_unavailable", utm="scope_unavailable", metrika="scope_unavailable")
         return sources
     requested = set(map(str, campaign_ids)) if campaign_ids is not None else None
+    if delivery is not None and requested is None:
+        raise CRMError(_CAMPAIGN_SCOPE)
     if requested is not None and not requested <= {
         item["campaign_id"] for items in scopes.values() for item in items
     }:
@@ -480,17 +482,26 @@ async def collect_ad_sources(config, registry, leads, *, project, start, end, zo
             lambda: _campaign_states(registry.scopes[name], rows, transport), pack_pairs, unpack_pairs,
         ), direct_limit, min(30, budget / 3))
 
-    state_jobs = []
-    for name, items in scopes.items():
-        items_for_states = [item for item in items if requested is None or item["campaign_id"] in requested]
-        if items_for_states:
-            state_jobs.append(read_states(name, items_for_states))
-    state_results = await bounded(state_jobs, min(30, budget / 3))
-    states = {key: state for result in state_results if result for key, state in result.items()}
-    failed_selection = any(result is None for result in state_results)
-    unknown_states = campaign_mode == "active" and "UNKNOWN" in states.values()
-    sources.selection_status = "incomplete" if failed_selection or unknown_states else "verified"
-    sources.selected = {key: state for key, state in states.items() if campaign_mode != "active" or state == "ON"}
+    if delivery is not None:
+        delivered = {(item["account"], item["campaign_id"]) for items in scopes.values() for item in items
+                     if item["campaign_id"] in requested}
+        if delivered != delivery.keys() or set(requested) != {key[1] for key in delivered}:
+            raise CRMError(_CAMPAIGN_SCOPE)
+        sources.selection_mode = "delivered"
+        sources.selection_status = "incomplete" if delivery_partial else "verified"
+        sources.selected = dict.fromkeys(delivered, "DELIVERED")
+    else:
+        state_jobs = []
+        for name, items in scopes.items():
+            items_for_states = [item for item in items if requested is None or item["campaign_id"] in requested]
+            if items_for_states:
+                state_jobs.append(read_states(name, items_for_states))
+        state_results = await bounded(state_jobs, min(30, budget / 3))
+        states = {key: state for result in state_results if result for key, state in result.items()}
+        failed_selection = any(result is None for result in state_results)
+        unknown_states = campaign_mode == "active" and "UNKNOWN" in states.values()
+        sources.selection_status = "incomplete" if failed_selection or unknown_states else "verified"
+        sources.selected = {key: state for key, state in states.items() if campaign_mode != "active" or state == "ON"}
 
     campaign_projects = defaultdict(set)
     for item in config["campaigns"]:
@@ -563,11 +574,17 @@ async def collect_ad_sources(config, registry, leads, *, project, start, end, zo
     for name, items in scopes.items():
         selected = [item for item in items if (item["account"], item["campaign_id"]) in sources.selected]
         single_product = [item for item in selected if len(campaign_projects[item["campaign_id"]]) == 1]
-        if single_product:
-            spend_jobs.append(read_spend(name, single_product))
-        if any(all(row[8:11]) for row in current.values()):
-            catalog_jobs.append(read_catalog(name, items))
-        for item in items:
+        if delivery is not None:
+            for item in single_product:
+                key = item["account"], item["campaign_id"]
+                sources.spend[key] = {"amount": delivery[key]["cost"], "currency": item.get("currency"),
+                                      "vat": "included"}
+        else:
+            if single_product:
+                spend_jobs.append(read_spend(name, single_product))
+            if any(all(row[8:11]) for row in current.values()):
+                catalog_jobs.append(read_catalog(name, items))
+        for item in (selected if delivery is not None else items):
             key = item["account"], item["campaign_id"]
             coverage = item.get("metrika_coverage")
             routes = metrika_route_specs(item)
@@ -583,7 +600,8 @@ async def collect_ad_sources(config, registry, leads, *, project, start, end, zo
     sources.status["direct_spend"] = (
         "available" if sources.selected else "no_campaigns"
     ) if spend_ok else "incomplete"
-    sources.status["utm"] = "incomplete" if "utm" in failed else "available"
+    sources.status["utm"] = ("historical_ads_unverified" if delivery is not None
+                             else "incomplete" if "utm" in failed else "available")
     if selected_routes or other_routes or sources.metrika_coverage:
         partial = any(coverage["status"] in {"partial", "unavailable"} for coverage in sources.metrika_coverage.values())
         sources.status["metrika"] = "incomplete" if "metrika" in failed or partial else "available"

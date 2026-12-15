@@ -371,7 +371,7 @@ async def read_crm_snapshot(settings, cfg, start, end, transport=None, *, checkp
 
 
 async def _report(settings, args, transport, *, snapshot=None, checkpoint=None, progress=None, budget=85,
-                  include_roistat=True):
+                  include_roistat=True, delivery=None, delivery_partial=False):
     cfg, source_dictionary, _ = settings.source_configuration(args.get("source_dictionary_version"))
     start, end = _day(args["date_from"]), _day(args["date_to"])
     ids = args.get("campaign_ids")
@@ -386,7 +386,7 @@ async def _report(settings, args, transport, *, snapshot=None, checkpoint=None, 
         cfg, settings.registry, leads, project=args["project"], start=start, end=end,
         zone=zone, campaign_mode=mode, campaign_ids=ids, transport=transport,
         budget=min(180 if checkpoint is not None else 48, deadline - clock() - 3),
-        checkpoint=checkpoint, progress=progress,
+        checkpoint=checkpoint, progress=progress, delivery=delivery, delivery_partial=delivery_partial,
     )
     report = lead_report(cfg, manifest, leads, sources, settings.review_key, project=args["project"],
                          date_from=args["date_from"], date_to=args["date_to"],
