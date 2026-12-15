@@ -3,7 +3,11 @@
 import argparse
 import asyncio
 import json
+import os
 import re
+import stat
+import sys
+import tempfile
 from collections import defaultdict
 from html import escape
 from pathlib import Path
@@ -17,7 +21,8 @@ from crm_leads import CRMError, lead_report, validate_config
 from crm_metrika_discover import _save_json, _state_json
 from crm_month_inventory import read_month_file
 from crm_month_report import _PRODUCTS, divide, numeric, sum_known
-from crm_sheets import Settings, read_crm_snapshot
+from crm_sheets import Settings, _unique_pairs, read_crm_snapshot
+from crm_stage_rules import VERSION
 from phase1_routing import Registry, _load_scopes
 
 
@@ -228,8 +233,63 @@ def offline_registry(raw, profile):
     return Registry(_load_scopes(raw, profile, {ref: f"offline-{index}" for index, ref in enumerate(refs)}))
 
 
+def check_inputs(directory, source_directory, stage_directory, contractors, source_version, stage_version):
+    if not all(re.fullmatch(VERSION, version) for version in (source_version, stage_version)):
+        raise CRMError("Проверьте имена версий источников и стадий CRM.")
+    source_root = directory.parent
+    required = [
+        contractors,
+        *(source_root / name for name in ("crm-config.json", "registry.json")),
+        *(source_root.parent / name for name in ("metrika-policy.json", "routes-evidence.json")),
+        *(directory / name for name in ("registry.json", "crm-config.json", "summary.json", "delivery.json",
+                                        "metrika-visits.json")),
+        source_directory / f"{source_version}.json", stage_directory / f"{stage_version}.json",
+    ]
+    problems = []
+    for path in required:
+        try:
+            info = path.lstat()
+        except FileNotFoundError:
+            problems.append(f"Отсутствует {path.name} — {path.absolute()}")
+        else:
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                problems.append(f"Проверьте тип файла, владельца и закрытые права — {path.absolute()}")
+    if problems:
+        raise CRMError("Проверка входных файлов:\n" + "\n".join(problems))
+
+
+def initialize_contractors(path, seed):
+    """Install validated local data atomically only if the history is absent."""
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        return False
+    parse_history(seed)
+    fd, temporary = tempfile.mkstemp(prefix=".contractors-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as file:
+            json.dump(seed, file, ensure_ascii=False, indent=2)
+            file.write("\n")
+        try:
+            os.link(temporary, path)
+        except FileExistsError:
+            return False
+        return True
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+
+
+class RequiredCRMCheckpoint(Checkpoint):
+    def read(self, key):
+        # A published CRM manifest and its pages are required for an offline rebuild.
+        return _state_json(self._file(key))
+
+
 async def build(directory, period, source_directory, stage_directory, contractors, *, source_version, stage_version,
                 original_profile):
+    check_inputs(directory, source_directory, stage_directory, contractors, source_version, stage_version)
     private_dir(directory)
     private_dir(directory.parent)
     source_root = directory.parent
@@ -240,7 +300,7 @@ async def build(directory, period, source_directory, stage_directory, contractor
     config, revision, _ = settings.source_configuration(source_version)
     manifest, leads = await read_crm_snapshot(
         settings, config, period.start, period.end,
-        checkpoint=Checkpoint(directory, ["crm", config, revision]), cache_only=True,
+        checkpoint=RequiredCRMCheckpoint(directory, ["crm", config, revision]), cache_only=True,
     )
     leads = {key: values for key, values in leads.items() if any(period.start <= row[1] <= period.end for row in values)}
     original_registry = _state_json(source_root / "registry.json")
@@ -387,9 +447,6 @@ def goal_table(goals):
 
 
 def main():
-    import os
-    import tempfile
-
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--directory", required=True, type=Path)
     parser.add_argument("--month", required=True, metavar="YYYY-MM")
@@ -399,10 +456,16 @@ def main():
     parser.add_argument("--stage-version", default="stages-v2")
     parser.add_argument("--original-profile", default="auditor-routes")
     parser.add_argument("--contractors", required=True, type=Path)
+    parser.add_argument("--initialize-contractors", action="store_true", help="Read initial contractor history from stdin")
     args = parser.parse_args()
     try:
         if not re.fullmatch(r"[0-9]{4}-(?:0[1-9]|1[0-2])", args.month):
             raise ValueError
+        if args.initialize_contractors:
+            seed = json.load(sys.stdin, object_pairs_hook=_unique_pairs)
+            created = initialize_contractors(args.contractors, seed)
+            status = "Создан справочник подрядчиков" if created else "Используется существующий справочник подрядчиков"
+            print(f"{status} — {args.contractors.absolute()}", flush=True)
         data = asyncio.run(build(
             args.directory, month_period(*map(int, args.month.split("-"))), args.source_directory,
             args.stage_directory, args.contractors, source_version=args.source_version,
@@ -429,6 +492,10 @@ def main():
         print("Готовы три HTML-отчёта и context-data-gaps.json.")
     except CRMError as exc:
         parser.exit(1, f"{exc}\n")
+    except FileNotFoundError as exc:
+        path = Path(exc.filename).absolute() if exc.filename else None
+        message = f"Отсутствует {path.name} — {path}" if path else str(exc)
+        parser.exit(1, f"{message}\n")
     except (OSError, KeyError, ValueError, TypeError, RecursionError) as exc:
         parser.exit(1, f"Отчёт остановлен ({type(exc).__name__}). Проверьте сохранённые входные файлы.\n")
 

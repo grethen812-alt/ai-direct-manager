@@ -1,5 +1,8 @@
 """Check conservative calculations and CRM replay from the existing visit cache."""
 
+import json
+import subprocess
+import sys
 import tempfile
 import unittest
 from dataclasses import replace
@@ -10,7 +13,7 @@ from zoneinfo import ZoneInfo
 
 from crm_ad_sources import collect_ad_sources
 from crm_audit_periods import month_period
-from crm_context_reports import render, rows_for_product
+from crm_context_reports import RequiredCRMCheckpoint, render, rows_for_product
 from crm_contractor_history import parse_history
 from crm_control_resume import Checkpoint
 from crm_leads import lead_report
@@ -19,6 +22,40 @@ from test_crm_sheets import fixture_config, lead, settings, UTM_FIRST
 
 
 class ContextReportsTest(unittest.IsolatedAsyncioTestCase):
+    def test_cli_lists_missing_files_and_seeds_history_without_overwriting(self):
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            directory = root / "auditor-next" / "routes-demo" / "control-month-2026-09"
+            directory.mkdir(parents=True, mode=0o700)
+            contractors = root / "contractor-history.json"
+            stages = root / "stages"
+            args = [sys.executable, "-m", "crm_context_reports", "--month", "2026-09", "--directory", str(directory),
+                    "--source-directory", str(root / "sources"), "--stage-directory", str(stages),
+                    "--contractors", str(contractors)]
+            missing = subprocess.run(args, capture_output=True, text=True, timeout=15)
+            self.assertEqual(missing.returncode, 1)
+            for file in (contractors, directory / "delivery.json", stages / "stages-v2.json",
+                         directory.parent / "registry.json", directory.parent.parent / "routes-evidence.json"):
+                self.assertIn(f"Отсутствует {file.name} — {file}", missing.stderr)
+
+            data = {"version": 1, "accounts": [{"product": "demo", "account": "cab", "login": "e-1234",
+                                                "assignments": [{"since": "2026-01-01", "contractor": "Пример"}]}]}
+            seeded = subprocess.run([*args, "--initialize-contractors"], input=json.dumps(data),
+                                    capture_output=True, text=True, timeout=15)
+            self.assertEqual(seeded.returncode, 1)  # Other required files are still absent.
+            self.assertNotIn(str(contractors), seeded.stderr)
+            self.assertEqual(contractors.stat().st_mode & 0o777, 0o600)
+            data["accounts"][0]["assignments"][0]["contractor"] = "Другое значение"
+            repeated = subprocess.run([*args, "--initialize-contractors"], input=json.dumps(data),
+                                      capture_output=True, text=True, timeout=15)
+            self.assertIn("Используется существующий справочник", repeated.stdout)
+            self.assertEqual(json.loads(contractors.read_text())["accounts"][0]["assignments"][0]["contractor"], "Пример")
+
+            cache = RequiredCRMCheckpoint(directory, ["demo"])
+            with self.assertRaises(FileNotFoundError) as error:
+                cache.read(("crm-published",))
+            self.assertEqual(Path(error.exception.filename), cache._file(("crm-published",)))
+
     async def test_replay_preserves_proof_and_three_reports(self):
         period = month_period(2026, 9)
         config = fixture_config()
