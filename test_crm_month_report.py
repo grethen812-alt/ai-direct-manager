@@ -6,8 +6,10 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import date
 
 from crm_month_report import as_html, render
+from crm_contractor_history import parse_history
 from crm_leads import CRMError
 
 
@@ -96,3 +98,29 @@ class MonthlyReportTest(unittest.TestCase):
         self.assertIn("**Кампаний с показами** Нет данных", report)
         self.assertIn("| demo-cab | 101 | Нет данных | Нет данных | Нет данных |", report)
         self.assertIn("20/31 · first: 0", report)
+
+    def test_assignment_applies_to_accounts_campaigns_and_landings(self):
+        account = {"product": "demo", "account": "demo-cab", "login": "e-123456",
+                   "assignments": [{"since": "2026-01-01", "contractor": "Название А"}]}
+        history = parse_history({"version": 1, "accounts": [account]})
+        visits = [{"product": "demo", "account": "demo-cab", "campaign_id": 101, "domain": "example.test",
+                   "path": "/sample", "evidence": [{"counter_id": 20, "visit_count": 0}]}]
+        report = render(self.summary, self.delivery, self.config, self.audits, history=history, visits=visits)
+        self.assertIn("| e-123456 | Название А | 2026-09-01 — 2026-09-30 |", report)
+        self.assertIn("| e-123456 | Название А | 101 | 200,00 RUB |", report)
+        self.assertIn("| example.test/sample | e-123456 | Название А | 101 | 20 | 0 |", report)
+        self.assertNotIn("demo-cab", report)
+
+    def test_changed_assignment_keeps_both_intervals_without_allocating_totals(self):
+        first = {"since": "2026-01-01", "contractor": "Название А"}
+        second = {"since": "2026-09-16", "contractor": "Название Б"}
+        account = {"product": "demo", "account": "demo-cab", "login": "e-123456",
+                   "assignments": [second, first]}
+        history = parse_history({"version": 1, "accounts": [account]})
+        self.assertEqual(history['demo', 'demo-cab'].at(date(2026, 9, 15)), "Название А")
+        self.assertEqual(history['demo', 'demo-cab'].at(date(2026, 9, 16)), "Название Б")
+        report = render(self.summary, self.delivery, self.config, self.audits, history=history)
+        self.assertIn("Название А | 2026-09-01 — 2026-09-15 | Нет данных", report)
+        self.assertIn("Название Б | 2026-09-16 — 2026-09-30 | Нет данных", report)
+        with self.assertRaises(CRMError):
+            parse_history({"version": 1, "accounts": [{**account, "assignments": [first, first]}]})

@@ -5,11 +5,13 @@ import os
 import sys
 import tempfile
 from collections import Counter, defaultdict
+from datetime import date
 from decimal import Decimal, InvalidOperation
 from html import escape
 from pathlib import Path
 
 from crm_control_resume import private_dir
+from crm_contractor_history import parse_history
 from crm_leads import CRMError
 from crm_metrika_discover import _state_json
 
@@ -148,12 +150,13 @@ def saved_period(source):
     return {key: nested.get(key) or source.get(key) for key in _PERIOD_KEYS}
 
 
-def render(summary, delivery, config, audits, *, missing_files=()):
+def render(summary, delivery, config, audits, *, missing_files=(), history=None, visits=()):
     summary_period, delivery_period = saved_period(summary), saved_period(delivery)
     if any(summary_period[key] and delivery_period[key] and summary_period[key] != delivery_period[key]
            for key in _PERIOD_KEYS):
         raise CRMError("Периоды сводки и отчёта Директа расходятся.")
     period = {key: summary_period[key] or delivery_period[key] for key in _PERIOD_KEYS}
+    dates = tuple(date.fromisoformat(period[key]) for key in _PERIOD_KEYS) if history is not None and all(period.values()) else None
     cases = mapping(summary.get("cases"))
     groups = defaultdict(list)
     campaign_config = {}
@@ -218,6 +221,23 @@ def render(summary, delivery, config, audits, *, missing_files=()):
             cfg = campaign_config.get((project, *key), {})
             return mapping(campaigns.get(key, {}).get("spend")).get("currency") or cfg.get("currency")
 
+        account_headers = ["Кабинет"] if history is None else ["Кабинет", "Подрядчик"]
+
+        def intervals(account):
+            assignment = (history or {}).get((project, account))
+            return assignment.intervals(*dates) if assignment and dates else []
+
+        def account_cells(account):
+            if history is None:
+                return [account]
+            assignment = history.get((project, account))
+            segments = intervals(account)
+            if len(segments) > 1:
+                contractor = "; ".join(f"{name or '—'} ({start} — {end})" for start, end, name in segments)
+            else:
+                contractor = segments[0][2] if segments else None
+            return [assignment.login if assignment else "—", contractor or "—"]
+
         currencies = {}
         for row in data:
             currencies.setdefault(currency_for(row), []).append(row)
@@ -244,6 +264,43 @@ def render(summary, delivery, config, audits, *, missing_files=()):
         rows, detailed = [], []
         delivery_by_campaign = {campaign_key(row): row for row in data}
         report_keys = delivery_by_campaign.keys() | campaigns.keys() | goal_rows.keys()
+        if history is not None:
+            by_account = defaultdict(list)
+            for key in sorted(report_keys):
+                by_account[key[0]].append(key)
+            account_rows = []
+            aggregates = defaultdict(list)
+            for account, keys in by_account.items():
+                login, _ = account_cells(account)
+                segments = intervals(account)
+                for start, end, contractor in segments or [(period["date_from"], period["date_to"], None)]:
+                    saved_rows = [delivery_by_campaign[key] for key in keys if key in delivery_by_campaign]
+                    currencies = {currency_for(row) for row in saved_rows}
+                    currency = next(iter(currencies)) if len(currencies) == 1 else None
+                    full = len(segments) <= 1
+                    cost = sum_known(saved_rows, "cost") if full and currency and len(saved_rows) == len(keys) else None
+                    crm_rows = [campaigns.get(key, {}) for key in keys]
+                    gross, qualified, trash = (sum_known(crm_rows, field) if full else None
+                                                for field in ("gross_leads", "qualified_leads", "trash_leads"))
+                    account_rows.append([login, contractor or "—", f"{start} — {end}", money(cost, currency),
+                                         number(gross), number(qualified), number(trash)])
+                    if contractor:
+                        aggregates[contractor].append({"currency": currency, "cost": cost, "gross": gross,
+                                                      "qualified": qualified, "trash": trash})
+            if account_rows:
+                lines.extend(["### Подрядчики", "", table([
+                    *account_headers, "Период назначения в отчёте", "Расходы", "Валовые CRM", "Квалиф. CRM", "Мусорные CRM",
+                ], account_rows), "", "Показатели относятся к сохранённой выборке кампаний. При смене подрядчика суммы "
+                "требуют разбивки расходов по датам открутки и лидов по датам привлечения.", ""])
+            totals = []
+            for contractor, values in sorted(aggregates.items()):
+                currencies = {value["currency"] for value in values}
+                currency = next(iter(currencies)) if len(currencies) == 1 else None
+                totals.append([contractor, money(sum_known(values, "cost") if currency else None, currency),
+                               *(number(sum_known(values, name)) for name in ("gross", "qualified", "trash"))])
+            if totals:
+                lines.extend([table(["Итог по подрядчику", "Расходы", "Валовые CRM", "Квалиф. CRM", "Мусорные CRM"],
+                                    totals), ""])
         for key in sorted(report_keys):
             row = delivery_by_campaign.get(key, {})
             cfg = campaign_config.get((project, *key), {})
@@ -252,26 +309,38 @@ def render(summary, delivery, config, audits, *, missing_files=()):
             cov = mapping(crm.get("metrika_coverage")) or mapping(cfg.get("metrika_coverage"))
             goals = goal_rows[key]
             cost, impressions, clicks = (row.get(field) for field in ("cost", "impressions", "clicks"))
-            rows.append([*key, money(cost, currency), number(impressions), number(clicks),
+            rows.append([*account_cells(key[0]), key[1], money(cost, currency), number(impressions), number(clicks),
                          pct(divide(clicks, impressions)), money(divide(cost, clicks), currency),
                          "см. ниже" if any(goal.get("group") == "direct_conversions" for goal in goals) else _NO_DATA,
                          "см. ниже" if any(goal.get("group") == "deals" for goal in goals) else _NO_DATA,
                          *crm_cells(crm), label(crm.get("cost_status")), reasons(cov)])
             values = [goal_display(goals, group) for group in ("direct_conversions", "deals")]
             if values != [_NO_DATA, _NO_DATA]:
-                detailed.append([*key, *values])
+                detailed.append([*account_cells(key[0]), key[1], *values])
         if rows:
             lines.extend(["### Кампании", "", table([
-                "Кабинет", "Кампания", "Расходы", "Показы", "Клики", "CTR", "CPC",
+                *account_headers, "Кампания", "Расходы", "Показы", "Клики", "CTR", "CPC",
                 "Прямые цели", "Сделки", "Валовые CRM", "Квалиф. CRM", "Доля квалиф.",
                 "CPL", "Стоимость квалиф.", "Статус CPL", "Покрытие Метрики",
             ], rows), ""])
         lines.extend(["### Прямые цели и переходы в сделки", ""])
         if detailed:
             lines.extend(["Формат значения — счётчик/цель · область: достижения.", "",
-                          table(["Кабинет", "Кампания", "Прямые конверсии", "Переходы в сделки"], detailed), ""])
+                          table([*account_headers, "Кампания", "Прямые конверсии", "Переходы в сделки"], detailed), ""])
         else:
             lines.extend([_NO_DATA, ""])
+
+        landing_rows = []
+        for finding in sorted(visits, key=lambda row: (row["domain"], row["path"], row["account"], row["campaign_id"])):
+            if finding["product"] != project:
+                continue
+            for check in finding["evidence"]:
+                landing_rows.append([finding["domain"] + finding["path"], *account_cells(finding["account"]),
+                                     finding["campaign_id"], check["counter_id"], number(check.get("visit_count"))])
+        if landing_rows:
+            lines.extend(["### Посадочные страницы по данным контрольного прогона", "",
+                          "Визиты показаны по счётчикам и кампаниям. Общий итог по странице требует проверки пересечений.", "",
+                          table(["Посадочная страница", *account_headers, "Кампания", "Счётчик", "Визиты"], landing_rows), ""])
 
         coverage = mapping(audit.get("coverage"))
         statuses = mapping(coverage.get("ad_sources")) or mapping(case.get("sources"))
@@ -341,6 +410,7 @@ td {{overflow-wrap: anywhere}}
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--directory", type=Path, required=True)
+    parser.add_argument("--contractors", type=Path, help="Закрытый JSON-файл назначений подрядчиков")
     args = parser.parse_args()
     directory = args.directory
     try:
@@ -355,7 +425,20 @@ def main():
                 absent.append(name)
         audits = {path.stem.removeprefix("audit-"): mapping(_state_json(path))
                   for path in sorted(directory.glob("audit-*.json"))}
-        report = as_html(render(*(inputs[name] for name in files), audits, missing_files=absent))
+        history = parse_history(_state_json(args.contractors)) if args.contractors else None
+        visits = ()
+        if history is not None:
+            try:
+                saved_visits = _state_json(directory / "metrika-visits.json")
+            except FileNotFoundError:
+                absent.append("metrika-visits.json")
+            else:
+                expected_period = saved_period(inputs["summary.json"] or inputs["delivery.json"])
+                if saved_period(saved_visits) != expected_period:
+                    raise CRMError("Период сохранённых визитов Метрики отличается от периода отчёта.")
+                visits = records(saved_visits.get("findings"))
+        report = as_html(render(*(inputs[name] for name in files), audits, missing_files=absent,
+                                history=history, visits=visits))
         output = directory / "report-ru.html"
         fd, draft = tempfile.mkstemp(prefix=".report-", dir=directory)
         try:
