@@ -47,6 +47,7 @@ class AdSources:
     selected: dict = field(default_factory=dict)
     metrika_coverage: dict = field(default_factory=dict)
     failures: list = field(default_factory=list)
+    landing_evidence: dict = field(default_factory=lambda: defaultdict(set))
 
 
 def _values_from_url(url):
@@ -336,7 +337,7 @@ async def _visit_rows(scope, item, counter, keys, first, last, transport, *, by_
 
 
 async def _visit_evidence(scope, item, candidates, earliest, latest, lookback, crm_zone, transport, *, by_roistat=False,
-                          checkpoint=None, progress_matches=None, progress=None):
+                          checkpoint=None, progress_matches=None, progress=None, missing_batches=None):
     if not candidates:
         return []
     zone = ZoneInfo(item["metrika_timezone"])
@@ -355,6 +356,9 @@ async def _visit_evidence(scope, item, candidates, earliest, latest, lookback, c
             key = ("visits", item["account"], item["campaign_id"], counter.id, scope.entry_urls, scope.entry_pages,
                    first.isoformat(), last.isoformat(), lookback, by_roistat, ids)
             cached = None if checkpoint is None else checkpoint.read(key)
+            if cached is None and missing_batches is not None:
+                missing_batches.append(len(ids))
+                continue
             if cached is None:
                 batch = []
                 async for client, when, ad, query in _visit_rows(
@@ -394,7 +398,9 @@ async def _visit_evidence(scope, item, candidates, earliest, latest, lookback, c
 
 async def collect_ad_sources(config, registry, leads, *, project, start, end, zone,
                              campaign_mode="active", campaign_ids=None, transport=None, budget=48,
-                             checkpoint=None, progress=None, delivery=None, delivery_partial=False):
+                             checkpoint=None, progress=None, delivery=None, delivery_partial=False, cache_only=False):
+    if cache_only and (checkpoint is None or delivery is None):
+        raise CRMError("Для офлайн-пересчёта нужны сохранённая открутка и контрольные точки.")
     sources = AdSources(selection_mode=campaign_mode)
     if registry is None:
         if campaign_ids is not None:
@@ -549,16 +555,26 @@ async def collect_ad_sources(config, registry, leads, *, project, start, end, zo
         if max(start, scope.valid_from) > min(end, scope.valid_to):
             return
         async def route_visits():
+            missing = [] if cache_only else None
+            route_matches = [] if cache_only else visits
             for by_roistat, keys in ((False, candidates), (True, roistat_candidates)):
                 # Stream completed batches into the result even if a later request times out.
                 result = await _visit_evidence(
                     scope, {**item, "metrika_timezone": route["timezone"]}, keys, start, end,
                     config.get("visit_lookback_days", 7), zone, transport, by_roistat=by_roistat,
-                    checkpoint=checkpoint, progress_matches=visits,
+                    checkpoint=checkpoint, progress_matches=route_matches, missing_batches=missing,
                     progress=(lambda message: emit("metrika", name, message)) if progress else None,
                 )
-                visits.extend(result)
-            return True
+                route_matches.extend(result)
+            if cache_only:
+                visits.extend(route_matches)
+                page = scope.entry_pages[0] if len(scope.entry_pages) == 1 and not scope.entry_urls else None
+                for lead_id, target, _ in route_matches:
+                    sources.landing_evidence[lead_id, *target[:2]].add(page)
+                if missing:
+                    sources.failures.append({"source": "metrika", "scope": name, "error": "missing_cached_batches",
+                                             "batches": len(missing)})
+            return not missing
 
         done = False
         try:
@@ -577,8 +593,9 @@ async def collect_ad_sources(config, registry, leads, *, project, start, end, zo
         if delivery is not None:
             for item in single_product:
                 key = item["account"], item["campaign_id"]
-                sources.spend[key] = {"amount": delivery[key]["cost"], "currency": item.get("currency"),
-                                      "vat": "included"}
+                if delivery[key].get("cost") is not None:
+                    sources.spend[key] = {"amount": delivery[key]["cost"], "currency": item.get("currency"),
+                                          "vat": "included"}
         else:
             if single_product:
                 spend_jobs.append(read_spend(name, single_product))

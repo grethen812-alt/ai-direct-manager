@@ -379,7 +379,8 @@ def _cost_status(metrics, spend, complete_attribution):
     return "computed" if metrics["gross_leads"] else "zero_denominator"
 
 
-def lead_report(config, manifest_data, leads, sources, review_key, *, project, date_from, date_to, review_offset=0):
+def lead_report(config, manifest_data, leads, sources, review_key, *, project, date_from, date_to, review_offset=0,
+                confirmed_breakdowns=False):
     manifest, period, zone, exported_at, _ = manifest_data
     start, end = _day(date_from), _day(date_to)
     if project not in config["projects"].values() or not period[0] <= start <= end <= period[1]:
@@ -390,6 +391,8 @@ def lead_report(config, manifest_data, leads, sources, review_key, *, project, d
     source_kinds = defaultdict(Counter)
     campaign_counts = defaultdict(Counter)
     ad_counts = defaultdict(Counter)
+    campaign_stages, landing_counts = defaultdict(Counter), defaultdict(Counter)
+    landing_stages = defaultdict(Counter)
     selected_totals = Counter()
     outside_selection = Counter()
     without_campaign = {channel: Counter() for channel in CHANNELS}
@@ -463,6 +466,14 @@ def lead_report(config, manifest_data, leads, sources, review_key, *, project, d
                 continue
             _increment(selected_totals, category, stage, config)
             _increment(campaign_counts[account, campaign], category, stage, config)
+            if confirmed_breakdowns:
+                campaign_stages[account, campaign][stage] += 1
+                locations = sources.landing_evidence.get((lead_id, account, campaign), ())
+                if len(locations) == 1:
+                    page = next(iter(locations))
+                    if page is not None:
+                        _increment(landing_counts[account, campaign, *page], category, stage, config)
+                        landing_stages[account, campaign, *page][stage] += 1
             if ad is not None:
                 _increment(ad_counts[account, campaign, ad], category, stage, config)
     spend_by_campaign = sources.spend
@@ -525,7 +536,7 @@ def lead_report(config, manifest_data, leads, sources, review_key, *, project, d
         selection_metrics.update(spend=spend, cost_status=cost_status)
     review.sort(key=lambda item: item["lead_ref"])
     review_end = review_offset + 300
-    return {
+    result = {
         "project": project, "date_from": date_from, "date_to": date_to,
         "exported_at": exported_at.isoformat(),
         "exported_at_precision": "datetime" if isinstance(exported_at, datetime) else "date",
@@ -569,6 +580,16 @@ def lead_report(config, manifest_data, leads, sources, review_key, *, project, d
                                      if status not in {"available", "no_campaigns"}],
                      "campaign_spend_available": bool(spend_by_campaign)},
     }
+    if confirmed_breakdowns:
+        result["confirmed_campaigns"] = {
+            key: {**_metrics(counts), "stage_counts": dict(campaign_stages[key])}
+            for key, counts in campaign_counts.items()
+        }
+        result["confirmed_landings"] = {
+            key: {**_metrics(counts), "stage_counts": dict(landing_stages[key])}
+            for key, counts in landing_counts.items()
+        }
+    return result
 
 def review_ref(key, lead_id):
     return digest(key.encode(), lead_id.encode(), "sha256").hex()[:32]
