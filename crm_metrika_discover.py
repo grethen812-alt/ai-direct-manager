@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from crm_ad_sources import ADS_CAMPAIGN_LIMIT, _campaign_states, _scope_campaigns
+from crm_ad_sources import _campaign_goal_metadata, ADS_CAMPAIGN_LIMIT, _campaign_states, _scope_campaigns
 from crm_leads import CRMError, _day
 from crm_network import RETRY_DELAYS, temporary_network_error
 from crm_sheets import Settings, _read_private_config, _unique_pairs
@@ -130,7 +130,9 @@ async def discovery_for_scope(scope, items, transport, progress=None, *, active_
         async with _http_client(url, headers, operation="get", transport=transport, direct_campaigns=batch) as client:
             params = {
                 "FieldNames": ["Id", "Type", "State"], "SelectionCriteria": {"Ids": batch},
-                **{field: ["CounterIds"] for field in _COUNTER_FIELDS.values()},
+                **{field: ["CounterIds", "BiddingStrategy"] + (
+                    ["PriorityGoals"] if name != "CpmBannerCampaign" else []
+                ) for name, field in _COUNTER_FIELDS.items()},
             }
             response = await _read_direct(
                 lambda: _direct_json(url, headers, params, client, max_wait=MAX_RETRY_SECONDS),
@@ -142,9 +144,10 @@ async def discovery_for_scope(scope, items, transport, progress=None, *, active_
             raise ValueError
         for row in rows:
             entry = entries[row["Id"]]
-            entry.update(state=row["State"], type=row["Type"])
+            entry.update(state=row["State"], type=row["Type"], **_campaign_goal_metadata(row))
             for name in _COUNTER_FIELDS:
-                for counter_id in ((row.get(name) or {}).get("CounterIds") or {}).get("Items", []):
+                details = row.get(name) or {}
+                for counter_id in (details.get("CounterIds") or {}).get("Items", []):
                     if type(counter_id) is not int or counter_id <= 0:
                         raise ValueError
                     entry["counter_ids"].add(counter_id)
@@ -298,7 +301,7 @@ async def _run_scopes(tasks, completed, failures, checkpoint, signature, progres
 
 
 async def discover(settings, day, *, transport=None, progress=None, checkpoint=None, deadline=None, delays=(),
-                   mode="all", campaign_ids=(), prior_rows=()):
+                   mode="all", campaign_ids=(), prior_rows=(), include_strategy=False):
     if settings.registry is None:
         raise CRMError("Загрузите отдельное окружение аудитора.")
     proposals, totals, failures, tasks = defaultdict(list), {}, {}, {}
@@ -336,7 +339,7 @@ async def discover(settings, day, *, transport=None, progress=None, checkpoint=N
     resumed = len(completed)
     if resumed and progress is not None:
         progress(f"[Метрика] Восстановлены завершённые области: {resumed}.")
-    selected_tasks = {}
+    selected_tasks, strategy_metadata = {}, {}
 
     async def run():
         if mode == "active":
@@ -345,7 +348,9 @@ async def discover(settings, day, *, transport=None, progress=None, checkpoint=N
                     progress(f"[Метрика] {key}: проверка актуальных статусов")
                 try:
                     states = await _read_direct(
-                        lambda: _campaign_states(scope, items, transport), f"{key}: статусы", progress,
+                        lambda: _campaign_states(scope, items, transport, **(
+                            {"strategy_metadata": strategy_metadata} if include_strategy else {}
+                        )), f"{key}: статусы", progress,
                     )
                 except CRMError as exc:
                     failures[key] = str(exc)
@@ -385,8 +390,14 @@ async def discover(settings, day, *, transport=None, progress=None, checkpoint=N
         if missing:
             failures.setdefault(key, "Сбор не завершён в пределах общего лимита")
             totals[project]["failed_campaigns"] += missing
-        proposals[project].extend({**row, "observed_at": row.get("observed_at", record["captured_at"])}
-                                  for row in record["entries"])
+        for row in record["entries"]:
+            candidate = {**row, "observed_at": row.get("observed_at", record["captured_at"])}
+            identity = row["account"], str(row["campaign_id"])
+            if identity in strategy_metadata:
+                for field in ("optimization_goal_ids", "priority_goal_ids"):
+                    candidate.pop(field, None)
+                candidate.update(strategy_metadata[identity])
+            proposals[project].append(candidate)
     for project, rows in proposals.items():
         for row in rows:
             counters, pages = row["counter_ids"], row["entry_pages"]

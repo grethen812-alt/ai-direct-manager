@@ -368,7 +368,8 @@ class CRMTest(unittest.IsolatedAsyncioTestCase):
                 return httpx.Response(200, json={"result": {"Clients": [{"ClientId": 501}]}})
             if path.endswith("/campaigns"):
                 self.assertEqual(body["params"]["SelectionCriteria"], {"Ids": [101, 102]})
-                self.assertEqual(body["params"]["UnifiedCampaignFieldNames"], ["CounterIds"])
+                self.assertEqual(body["params"]["UnifiedCampaignFieldNames"],
+                                 ["CounterIds", "BiddingStrategy", "PriorityGoals"])
                 if paths.count(path) == 1:
                     raise httpx.ConnectTimeout("private-network-message") from ssl.SSLWantReadError("fixture")
                 return httpx.Response(200, json={"result": {"Campaigns": [

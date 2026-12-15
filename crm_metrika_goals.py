@@ -17,7 +17,7 @@ from crm_metrika_discover import _save_json, _state_json
 
 
 SCHEMA_VERSION = 1
-RULES_VERSION = "metrika-goals-v1"
+RULES_VERSION = "metrika-goals-v2"
 DEFAULT_FILE = "metrika-goal-dictionary.json"
 _CATEGORIES = {
     "lead_submission": {"submission"},
@@ -34,10 +34,19 @@ _OBSERVED_INTERMEDIATE = {
     "chat": "click", "email": "click", "messenger": "click", "phone": "click", "social": "click",
     "file": "file_download", "search": "site_search", "number": "page_views", "visit_duration": "visit_duration",
 }
+# Restricted vocabulary of explicitly successful configured event IDs.
+_TRIGGERS = {
+    "lead_submitted": ("lead_submission", "submission"),
+    "form_submit_success": ("lead_submission", "submission"),
+    "demo_request_submitted": ("lead_submission", "submission"),
+    "callback_request_submitted": ("lead_submission", "submission"),
+    "lead_moved_to_deal": ("lead_quality", "moved_to_deal"),
+    "deal_created_from_lead": ("lead_quality", "moved_to_deal"),
+}
 _HINTS = (
     ("lead_quality", "mql", r"\bmql\b"),
     ("lead_quality", "moved_to_work", r"переход в работу|передан[а-я]* в работу|взят[а-я]* в работу"),
-    ("lead_quality", "moved_to_deal", r"переход в сделку|перев[её]д[её]н[а-я]* в сделку|создани[ея] сделки"),
+    ("lead_quality", "moved_to_deal", r"переход в сделку|перешли в сделки|перев[её]д[её]н[а-я]* в сделку|создани[ея] сделки"),
     ("non_target_lead", "trash", r"\b(?:tresh|trash|мусор[а-я]*)\b"),
     ("non_target_lead", "invalid_lead", r"лев(?:ая|ые) заявк[аи]"),
     ("non_target_lead", "outside_target_audience", r"не наш[аи] ца|вне целевой аудитории"),
@@ -48,7 +57,7 @@ _HINTS = (
     ("intermediate", "click", r"\bклик[аи]?\b|\bclick\b"),
     ("intermediate", "file_download", r"скачивани[ея] файла|\bdownload\b"),
     ("lead_submission", "submission",
-     r"получени[ея] заявки|отправк[аи] заявки|заявка отправлена|успешная отправка формы|\blead submitted\b"),
+     r"получени[ея] заявки|отправк[аи] заявки|заявка отправлена|заявка на демо|заказ звонка|успешная отправка формы|\blead submitted\b"),
 )
 _SCORE = re.compile(r"\bscore\s*(>=|<=|>|<|=|≥|≤)\s*(\d{1,8}(?:[.,]\d{1,8})?)(?![\d.,%])")
 
@@ -59,6 +68,29 @@ def digest(value):
 
 def decision(category, event, **details):
     return {"category": category, "event": event, **details}
+
+
+def goal_settings(goal):
+    """Project only a recognized exact event, never arbitrary conditions or URLs."""
+    if goal.get("type") != "action":
+        return {}
+    conditions = goal.get("conditions")
+    if (isinstance(conditions, list) and len(conditions) == 1 and isinstance(conditions[0], dict)
+            and conditions[0].get("type") == "exact" and isinstance(conditions[0].get("url"), str)
+            and conditions[0]["url"] in _TRIGGERS):
+        return {"exact_event": conditions[0]["url"]}
+    return {}
+
+
+def report_group(value, status, structure):
+    if value and value["category"] == "exclude":
+        return "excluded"
+    if status in {"automatic", "owner_confirmed"} and structure != "compound" and value:
+        if value["category"] == "lead_submission":
+            return "direct_conversions"
+        if value["event"] == "moved_to_deal":
+            return "deals"
+    return "supplemental"
 
 
 def suggest(goal):
@@ -72,17 +104,28 @@ def suggest(goal):
             details = {"operator": {"≥": ">=", "≤": "<="}.get(operator, operator),
                        "threshold": threshold.replace(",", ".")}
         hints.append(decision("predicted_quality", "solvai_score", **details))
+    trigger = _TRIGGERS.get(goal.get("exact_event")) if goal["type"] == "action" else None
+    if trigger:
+        confirmed = decision(*trigger)
+        if all(hint == confirmed for hint in hints):
+            return "automatic", "configured_success_event", confirmed
+        return "ambiguous", "configured_event_and_name_disagree", confirmed
     native_event = _OBSERVED_INTERMEDIATE.get(goal["type"])
     if native_event and all(hint["category"] == "intermediate" and hint["event"] in {native_event, "click"}
                             for hint in hints):
         return "automatic", "documented_goal_type", decision("intermediate", native_event)
     if len(hints) > 1:
-        return "needs_review", "multiple_name_hints", None
+        return "ambiguous", "multiple_name_hints", None
+    hint = hints[0] if hints else None
     if goal["type"] == "step":
-        return "needs_review", "compound_steps_unverified", hints[0] if hints else None
+        return "ambiguous", "compound_steps_unverified", hint
     if native_event:
-        return "needs_review", "goal_type_and_name_disagree", hints[0]
-    return "needs_review", "name_hint_only" if hints else "insufficient_evidence", hints[0] if hints else None
+        return "ambiguous", "goal_type_and_name_disagree", hint
+    if (hint and goal["type"] in {"action", "url"}
+            and report_group(hint, "automatic", "unknown") == "supplemental"
+            and (hint["category"] != "predicted_quality" or "threshold" in hint)):
+        return "automatic", "supplemental_name_and_type", hint
+    return "ambiguous", "missing_trigger_evidence" if hint else "insufficient_evidence", hint
 
 
 def validate_decision(value):
@@ -118,11 +161,15 @@ def observations(report, counters):
             if (type(goal_id) is not int or goal_id < 1 or str(goal_id) in goals[key]
                     or not isinstance(goal.get("name"), str) or not isinstance(goal.get("type"), str)):
                 raise CRMError("В сохранённой сверке найден некорректный или дублированный ID цели.")
-            goals[key][str(goal_id)] = {"name": goal["name"], "type": goal["type"]}
+            observed = {"name": goal["name"], "type": goal["type"]}
+            if goal.get("exact_event") in _TRIGGERS:
+                observed["exact_event"] = goal["exact_event"]
+            observed.update(goal_settings(goal))
+            goals[key][str(goal_id)] = observed
     return goals, unavailable
 
 
-def build_dictionary(report, counters, previous):
+def build_dictionary(report, counters, previous, campaigns=None):
     observed, unavailable = observations(report, counters)
     if previous and previous.get("schema_version") != SCHEMA_VERSION:
         raise CRMError("Версия схемы справочника целей не поддерживается.")
@@ -144,42 +191,55 @@ def build_dictionary(report, counters, previous):
             manual = old.get("decision")
             if manual is not None and old.get("observed") == goal:
                 entry.update(status="owner_confirmed", reason="owner_decision", decision=validate_decision(manual))
-            elif old and old.get("observed") != goal:
-                entry.update(status="needs_review", reason="goal_metadata_changed")
-                if manual is not None:
-                    entry["previous_decision"] = validate_decision(manual)
-            elif old.get("reason") == "goal_metadata_changed":
-                entry.update(status="needs_review", reason="goal_metadata_changed")
-                if "previous_decision" in old:
-                    entry["previous_decision"] = old["previous_decision"]
+            elif manual is not None:
+                entry["previous_decision"] = validate_decision(manual)
+            elif "previous_decision" in old:
+                entry["previous_decision"] = old["previous_decision"]
+            entry["report_group"] = report_group(entry["decision"] or proposal, entry["status"], entry["structure"])
             entries[goal_id] = entry
         catalog[key] = {
             "status": "observed" if key in observed else "goal_list_unavailable" if key in unavailable else "outside_policy",
             "goals": entries,
         }
+    optimization = optimization_index(campaigns or {}, observed)
     result = {"schema_version": SCHEMA_VERSION, "rules_version": RULES_VERSION, "counters": catalog,
               "observation_hash": digest(observed), "aggregation": "per_counter_and_goal_only",
-              "lead_quality_source": "crm"}
+              "lead_quality_source": "crm", "optimization": optimization}
     return {**result, "revision": digest(result)}
 
 
-def stage_approvals(dictionary, report, counters):
-    checked = build_dictionary(report, counters, dictionary)
-    if dictionary.get("observation_hash") != checked["observation_hash"]:
-        raise CRMError("Обновите справочник по сохранённой сверке перед сборкой профиля.")
+def optimization_index(snapshot, observed):
+    result = {}
+    for rows in snapshot.get("candidates", {}).values():
+        for row in rows:
+            scoped = {str(counter) for counter in row["counter_ids"]} & observed.keys()
+            campaign = result.setdefault(row["account"], {}).setdefault(str(row["campaign_id"]), {})
+            for field in ("optimization_goal_ids", "priority_goal_ids"):
+                if field not in row:
+                    continue
+                matches, unresolved = {}, []
+                for goal_id in {str(value) for value in row[field]}:
+                    counters = sorted(counter for counter in scoped if goal_id in observed[counter])
+                    if len(counters) == 1:
+                        matches.setdefault(counters[0], []).append(goal_id)
+                    else:
+                        unresolved.append(goal_id)
+                campaign[field] = {"by_counter": {key: sorted(ids, key=int) for key, ids in matches.items()},
+                                   "unresolved": sorted(unresolved, key=int)}
+    return result
+
+
+def stage_approvals(dictionary, report, counters, campaigns=None):
+    checked = build_dictionary(report, counters, dictionary, campaigns)
     choices = {}
     for key, counter in checked["counters"].items():
         if counter["status"] != "observed":
             continue
         choices[key] = {}
         for goal_id, goal in counter["goals"].items():
-            if goal["status"] == "owner_confirmed":
-                value = goal["decision"]
-            elif goal["status"] == "automatic":
-                value = goal["proposal"]
-            else:
+            if goal["status"] == "not_observed":
                 continue
-            choices[key][goal_id] = "exclude" if value["category"] == "exclude" else "diagnostic"
+            choices[key][goal_id] = "exclude" if goal["report_group"] == "excluded" else "diagnostic"
     return choices, checked
 
 
@@ -196,19 +256,22 @@ def main():
         report = _state_json(output / "routes-evidence.json")
         previous = _state_json(path) if path.exists() or path.is_symlink() else {}
         # A local edit is preserved by (counter ID, goal ID) and checked against the capture.
-        dictionary = build_dictionary(report, counters, previous)
+        snapshot = output / "routes-active-candidates.json"
+        dictionary = build_dictionary(report, counters, previous, _state_json(snapshot) if snapshot.exists() else None)
         _save_json(path, dictionary)
-        totals = Counter()
+        totals, groups = Counter(), Counter()
         for key, counter in dictionary["counters"].items():
             if counter["status"] == "goal_list_unavailable":
                 print(f"Счётчик {key}: список целей отсутствует в сохранённой сверке.")
             for goal_id, goal in counter["goals"].items():
                 totals[goal["status"]] += 1
-                if goal["status"] == "needs_review":
+                if goal["status"] != "not_observed":
+                    groups[goal["report_group"]] += 1
+                if goal["status"] == "ambiguous":
                     print(json.dumps({"счётчик": key, "цель": goal_id, **goal["observed"],
                                       "причина": goal["reason"], "предложение": goal["proposal"]},
                                      ensure_ascii=False))
-        print("Сводка по целям:", dict(totals))
+        print("Сводка по целям:", dict(groups), "| неоднозначные:", totals["ambiguous"])
         print("Закрытый справочник:", path)
     except CRMError as exc:
         sys.exit(str(exc))

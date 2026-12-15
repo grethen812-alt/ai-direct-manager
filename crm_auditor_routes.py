@@ -20,11 +20,11 @@ from crm_auditor_stage import candidate_plan, counter_policy, local_record, stag
 from crm_initialize import exported_token
 from crm_leads import CRMError, _day, validate_config
 from crm_metrika_discover import _save_json, _state_json, discover
-from crm_metrika_goals import stage_approvals
+from crm_metrika_goals import DEFAULT_FILE, build_dictionary, stage_approvals
 from crm_metrika_review import review, review_signature
 from crm_metrika_verify import allowed_campaigns, candidate_rows, credentials
 from crm_network import RETRY_DELAYS
-from crm_sheets import Settings, _CONFIG_ENV
+from crm_sheets import Settings, _CONFIG_ENV, _GOAL_DICTIONARY_ENV
 from phase1_routing import PROFILE_ENV, REGISTRY_ENV, Registry, _MAX_FILTER_CONDITIONS
 
 
@@ -148,7 +148,7 @@ def compile_routes(raw, config, rows, evidence, start, end, approvals):
                         for counter in counters
                     )
                     outcomes[key] = {"scope": route, "zone": zone,
-                                     "status": "ready" if complete_goals else "goals_pending"}
+                                     "status": "ready" if complete_goals else "goal_list_unavailable"}
                     continue
         outcomes[key] = {"status": status}
     campaigns = []
@@ -183,6 +183,8 @@ def publish_build(output, root, raw, config, exports, environment, outcomes, app
         result = output / draft.name[1:]
         values = {REGISTRY_ENV: result / "registry.json", PROFILE_ENV: _PROFILE,
                   _CONFIG_ENV: result / "crm-config.json"}
+        if goal_dictionary is not None:
+            values[_GOAL_DICTIONARY_ENV] = result / "metrika-goal-dictionary.json"
         launcher = [f". {shlex.quote(str(root / 'crm-auditor.env'))} || return 1", *exports,
                     f". {shlex.quote(str(root / 'auditor-metrika.env'))} || return 1",
                     f'export {_TOKEN_REF}="$YD_METRIKA_TOKEN"']
@@ -197,6 +199,7 @@ async def collect(settings, previous, day, output, allowed):
     prior = [row for rows in previous["candidates"].values() for row in rows]
     checkpoint = output / f"routes-direct-{day.isoformat()}.json"
     snapshot = await discover(settings, day, mode="active", prior_rows=prior, checkpoint=checkpoint,
+                              include_strategy=True,
                               deadline=480, delays=RETRY_DELAYS, progress=lambda message: print(message, flush=True))
     _save_json(output / "routes-active-candidates.json", snapshot)
     return snapshot
@@ -252,7 +255,10 @@ def main():
         review_path = output / "routes-evidence.json"
         if args.action == "collect":
             evidence = asyncio.run(review(allowed, rows, set(), tokens[0][1], start, end, review_path,
-                                          full_review=True, additional_counters=current))
+                                          full_review=True, additional_counters=current, metadata_day=args.day.isoformat()))
+            dictionary_path = output / DEFAULT_FILE
+            previous = _state_json(dictionary_path) if dictionary_path.exists() or dictionary_path.is_symlink() else {}
+            _save_json(dictionary_path, build_dictionary(evidence, current, previous, snapshot))
             counts = Counter(item["status"] for item in evidence["access"].values())
             print(f"Доступы: {dict(counts)}. Страниц проверено: {len(evidence['findings'])}. "
                   f"Дедлайн не исчерпан: {evidence['complete']}.")
@@ -263,10 +269,14 @@ def main():
             if not evidence["complete"] or evidence.get("signature") != expected:
                 raise CRMError("Для этого периода сначала завершите сбор доказательств.")
             goal_dictionary = None
-            if args.goal_dictionary:
-                approvals, goal_dictionary = stage_approvals(_state_json(args.goal_dictionary), evidence, current)
+            if args.goal_approvals:
+                approvals = _state_json(args.goal_approvals)
             else:
-                approvals = _state_json(args.goal_approvals) if args.goal_approvals else {}
+                path = args.goal_dictionary or output / DEFAULT_FILE
+                previous = _state_json(path) if args.goal_dictionary or path.exists() or path.is_symlink() else {}
+                approvals, goal_dictionary = stage_approvals(previous, evidence, current, snapshot)
+                if args.goal_dictionary is None:
+                    _save_json(path, goal_dictionary)
             registry, config, outcomes = compile_routes(raw, settings.config, rows, evidence, start, end, approvals)
             if not registry["counters"]:
                 raise CRMError("Подтверждённых маршрутов пока нет. Проверьте закрытые результаты.")

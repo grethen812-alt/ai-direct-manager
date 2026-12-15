@@ -17,6 +17,7 @@ from pathlib import Path
 import httpx
 
 from crm_leads import CRMError, _day
+from crm_metrika_goals import goal_settings
 from crm_metrika_discover import _save_json, _state_json
 from crm_metrika_verify import allowed_campaigns, candidate_rows, credentials, observed_visits, request
 from crm_sheets import Settings
@@ -98,7 +99,7 @@ def review_signature(allowed, rows, pilot, additional_counters, start, end, full
 
 
 async def review(allowed, rows, pilot, token, start, end, output, *, transport=None, inspect_page=landing_tags,
-                 full_review=False, additional_counters=()):
+                 full_review=False, additional_counters=(), metadata_day=None):
     required, disputed = plan(rows)
     if full_review:
         disputed = [row for row in rows if row[1] and row[2]]
@@ -107,8 +108,9 @@ async def review(allowed, rows, pilot, token, start, end, output, *, transport=N
     if output.exists():
         previous = _state_json(output)
         if previous.get("signature") == signature and (full_review or not previous["complete"]):
-            access.update({int(counter): info for counter, info in previous["access"].items()
-                           if info["status"] == "available" and "goals_status" not in info})
+            if previous.get("metadata_day") == metadata_day:
+                access.update({int(counter): info for counter, info in previous["access"].items()
+                               if info["status"] == "available" and "goals_status" not in info})
             findings.extend(row for row in previous["findings"]
                             if all(item["visits"] is not None for item in row["evidence"]))
     done = {(row["product"], row["account"], row["campaign_id"], row["domain"], row["path"])
@@ -123,7 +125,7 @@ async def review(allowed, rows, pilot, token, start, end, output, *, transport=N
     def publish(complete=False):
         result = {"signature": signature, "complete": complete, "date_from": start.isoformat(), "date_to": end.isoformat(),
                   "mysnab_pilot_ids": sorted(pilot), "access": access, "findings": findings,
-                  "aggregation": "do_not_sum_across_counters"}
+                  "aggregation": "do_not_sum_across_counters", "metadata_day": metadata_day}
         _save_json(output, result)
         return result
 
@@ -151,8 +153,8 @@ async def review(allowed, rows, pilot, token, start, end, output, *, transport=N
             if full_review or any(counter in ids for _, ids, _, _ in disputed) or counter in pilot:
                 try:
                     data = await call(lambda: read(counter, "/goals"), f"[Метрика] Цели {counter}")
-                    info["goals"] = [{key: goal[key] for key in ("id", "name", "type") if key in goal}
-                                     for goal in data["goals"]]
+                    info["goals"] = [{**{key: goal[key] for key in ("id", "name", "type") if key in goal},
+                                      **goal_settings(goal)} for goal in data["goals"]]
                 except (httpx.HTTPError, asyncio.TimeoutError, ValueError, KeyError, TypeError):
                     info["goals_status"] = "unavailable"
             return info

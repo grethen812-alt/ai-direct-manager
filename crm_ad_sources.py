@@ -90,7 +90,38 @@ def _scope_campaigns(config, registry, project, start, end):
     return grouped
 
 
-async def _campaign_states(scope, items, transport):
+def _strategy_goals(value):
+    goals = set()
+    if isinstance(value, dict):
+        for key, entry in value.items():
+            if key == "GoalId" and type(entry) is int and entry > 0:
+                goals.add(entry)
+            elif isinstance(entry, (dict, list)):
+                goals.update(_strategy_goals(entry))
+    elif isinstance(value, list):
+        for entry in value:
+            goals.update(_strategy_goals(entry))
+    return goals
+
+
+_STRATEGY_FIELDS = {
+    "TextCampaignFieldNames": ["BiddingStrategy", "PriorityGoals"],
+    "UnifiedCampaignFieldNames": ["BiddingStrategy", "PriorityGoals"],
+    "CpmBannerCampaignFieldNames": ["BiddingStrategy"],
+}
+
+
+def _campaign_goal_metadata(row):
+    metadata = {}
+    for kind in ("TextCampaign", "UnifiedCampaign", "CpmBannerCampaign"):
+        details = row.get(kind) or {}
+        for source, target in (("BiddingStrategy", "optimization_goal_ids"), ("PriorityGoals", "priority_goal_ids")):
+            if isinstance(details.get(source), dict):
+                metadata[target] = sorted(_strategy_goals(details[source]))
+    return metadata
+
+
+async def _campaign_states(scope, items, transport, *, strategy_metadata=None):
     headers = _direct_headers(scope)
     await retry_read(_require_direct_cabinet, scope, headers, transport,
                      max_wait=MAX_RETRY_SECONDS, attempt_timeout=15)
@@ -103,6 +134,7 @@ async def _campaign_states(scope, items, transport):
         async with _http_client(url, headers, operation="get", transport=transport, direct_campaigns=batch) as client:
             data = await retry_read(_direct_json, url, headers, {
                 "FieldNames": ["Id", "State"], "SelectionCriteria": {"Ids": batch},
+                **(_STRATEGY_FIELDS if strategy_metadata is not None else {}),
             }, client, max_wait=MAX_RETRY_SECONDS, attempt_timeout=15)
         _check_direct_result(data, "campaigns", batch)
         rows = data["result"]["Campaigns"]
@@ -112,7 +144,10 @@ async def _campaign_states(scope, items, transport):
             state = row["State"]
             if state not in _STATES:
                 raise ValueError
-            states[ids[row["Id"]]] = state
+            identity = ids[row["Id"]]
+            states[identity] = state
+            if strategy_metadata is not None:
+                strategy_metadata[identity] = _campaign_goal_metadata(row)
     return states
 
 

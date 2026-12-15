@@ -30,6 +30,7 @@ from phase1_routing import PROFILE_ENV, REGISTRY_ENV, Registry
 
 _CONFIG_ENV = "YD_CRM_CONFIG_FILE"
 _SOURCE_DIRECTORY_ENV = "YD_CRM_SOURCE_DICTIONARY_DIR"
+_GOAL_DICTIONARY_ENV = "YD_CRM_METRIKA_GOAL_DICTIONARY_FILE"
 _SOURCE_VERSION_PATTERN = r"[a-z][a-z0-9_-]{0,63}"
 _OAUTH_URL = "https://oauth2.googleapis.com/token"
 _SHEETS_URL = "https://sheets.googleapis.com/v4/spreadsheets"
@@ -96,6 +97,7 @@ class Settings:
     registry: Registry | None = field(default=None, repr=False)
     roistat_tokens: dict = field(default_factory=dict, repr=False)
     source_dictionary_dir: Path | None = field(default=None, repr=False)
+    metrika_goal_dictionary: Path | None = field(default=None, repr=False)
 
     def source_configuration(self, version=None):
         if self.source_dictionary_dir is None:
@@ -146,7 +148,8 @@ class Settings:
             if any(not re.fullmatch(r"[!-~]{1,2048}", token) for token in tokens.values()):
                 raise ValueError
             source_directory = Path(env[_SOURCE_DIRECTORY_ENV]) if _SOURCE_DIRECTORY_ENV in env else None
-            return cls(config, *credentials, review_key, registry, tokens, source_directory)
+            goal_path = Path(env[_GOAL_DICTIONARY_ENV]) if _GOAL_DICTIONARY_ENV in env else None
+            return cls(config, *credentials, review_key, registry, tokens, source_directory, goal_path)
         except (AttributeError, OSError, KeyError, ValueError, RecursionError):
             raise CRMError("Проверьте закрытую конфигурацию CRM и переменные Google OAuth.") from None
 
@@ -344,14 +347,23 @@ async def _report(settings, args, transport):
     # The commissioning CLI uses Settings from this module; import its reusable read path lazily.
     from crm_metrika_discover import audit_candidates
 
-    report["roistat"], report["metrika_candidates"] = await asyncio.gather(
+    from crm_metrika_goal_reports import collect_goal_report
+
+    report["roistat"], report["metrika_candidates"], goal_report = await asyncio.gather(
         _roistat_visits(settings, args["project"], start, end, zone, transport),
         audit_candidates(cfg, settings.registry, args["project"], start, end, sources.selected, transport,
                          active_only=mode == "active"),
+        collect_goal_report(settings.metrika_goal_dictionary, cfg, settings.registry,
+                            args["project"], start, end, sources.selected, transport),
     )
     if report["roistat"]["status"] != "available":
         report["coverage"]["limitations"].append({"source": "roistat", "status": report["roistat"]["status"]})
+    if settings.metrika_goal_dictionary is not None:
+        report["metrika_goals"] = goal_report
     result = json.dumps(report, ensure_ascii=False, allow_nan=False)
+    if len(result.encode("utf-8")) > _MAX_OUTPUT_BYTES and "metrika_goals" in report:
+        report["metrika_goals"] = {"status": "output_limited"}
+        result = json.dumps(report, ensure_ascii=False, allow_nan=False)
     if len(result.encode("utf-8")) > _MAX_OUTPUT_BYTES:
         raise CRMError("Отчёт CRM превышает допустимый объём. Сузьте период.")
     return result

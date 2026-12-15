@@ -66,7 +66,7 @@ class AuditorRoutesTest(unittest.TestCase):
         registry, _, outcomes = compile_routes(
             self.raw, fixture_config(), self.rows, self.report, self.start, self.end, {},
         )
-        self.assertEqual(outcomes[self.key]["status"], "goals_pending")
+        self.assertEqual(outcomes[self.key]["status"], "goal_list_unavailable")
         self.assertEqual(registry["scopes"]["verified-101"]["counters"], {"counter-202": [], "counter-303": []})
 
 
