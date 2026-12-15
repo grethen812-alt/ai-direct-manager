@@ -85,7 +85,7 @@ async def goal_reaches(scope, counter, campaign, ids, start, end, transport):
     return list(map(int, metrics))
 
 
-async def collect_goal_report(path, config, registry, project, start, end, selected, transport, *, deadline=15):
+async def collect_goal_report(path, config, registry, project, start, end, selected, transport, *, deadline=15, checkpoint=None):
     if not path or registry is None:
         return {"status": "not_configured"}
     try:
@@ -111,9 +111,14 @@ async def collect_goal_report(path, config, registry, project, start, end, selec
             for offset in range(0, len(batch), _BATCH_SIZE):
                 entries = [entry for _, _, entry in batch[offset:offset + _BATCH_SIZE]]
                 try:
-                    values = await goal_reaches(
-                        scope, counter, campaign, [item["goal_id"] for item in entries], first, last, transport,
-                    )
+                    ids = [item["goal_id"] for item in entries]
+                    key = ("goal-reaches", entries[0]["scope"], campaign, counter.id,
+                           first.isoformat(), last.isoformat(), ids)
+                    values = None if checkpoint is None else checkpoint.read(key)
+                    if values is None:
+                        values = await goal_reaches(scope, counter, campaign, ids, first, last, transport)
+                        if checkpoint is not None:
+                            checkpoint.write(key, values)
                 except (httpx.HTTPError, UpstreamError, ValueError, OverflowError, TypeError, KeyError, asyncio.TimeoutError):
                     for entry in entries:
                         entry["status"] = "unavailable"

@@ -1,5 +1,6 @@
 """Private acquisition of scoped Yandex evidence and campaign expenses for CRM."""
 
+import asyncio
 import csv
 import io
 import json
@@ -45,6 +46,7 @@ class AdSources:
     selection_status: str = "not_configured"
     selected: dict = field(default_factory=dict)
     metrika_coverage: dict = field(default_factory=dict)
+    failures: list = field(default_factory=list)
 
 
 def _values_from_url(url):
@@ -156,7 +158,7 @@ async def _campaign_states(scope, items, transport, *, strategy_metadata=None):
     return states
 
 
-async def _campaign_costs(scope, items, start, end, transport):
+async def _campaign_costs(scope, items, start, end, transport, *, checkpoint=None, scope_name=None):
     ids = sorted(int(item["campaign_id"]) for item in items)
     costs = defaultdict(Decimal)
     headers = _direct_headers(scope)
@@ -166,22 +168,30 @@ async def _campaign_costs(scope, items, start, end, transport):
         first = start
         while first <= end:
             last = min(first + timedelta(days=max_days - 1), end)
-            raw = await retry_read(_direct_report, scope, headers, transport, {
-                "date_from": first.isoformat(), "date_to": last.isoformat(),
-                "campaign_ids": batch, "report_type": "CAMPAIGN_PERFORMANCE_REPORT",
-                "field_names": ["Date", "CampaignId", "Cost"],
-            }, batch)
-            seen = set()
-            for row in csv.DictReader(io.StringIO(raw), delimiter="\t"):
-                day, campaign = row["Date"], row["CampaignId"]
-                amount = Decimal(row["Cost"])
-                if (
-                    not first.isoformat() <= day <= last.isoformat() or (day, campaign) in seen
-                    or not amount.is_finite() or amount < 0
-                ):
-                    raise ValueError
-                seen.add((day, campaign))
-                costs[campaign] += amount
+            key = ("spend-slice", scope_name, batch, first.isoformat(), last.isoformat())
+            values = None if checkpoint is None else checkpoint.read(key)
+            if values is None:
+                values = []
+                raw = await retry_read(_direct_report, scope, headers, transport, {
+                    "date_from": first.isoformat(), "date_to": last.isoformat(),
+                    "campaign_ids": batch, "report_type": "CAMPAIGN_PERFORMANCE_REPORT",
+                    "field_names": ["Date", "CampaignId", "Cost"],
+                }, batch)
+                seen = set()
+                for row in csv.DictReader(io.StringIO(raw), delimiter="\t"):
+                    day, campaign = row["Date"], row["CampaignId"]
+                    amount = Decimal(row["Cost"])
+                    if (
+                        not first.isoformat() <= day <= last.isoformat() or (day, campaign) in seen
+                        or not amount.is_finite() or amount < 0
+                    ):
+                        raise ValueError
+                    seen.add((day, campaign))
+                    values.append([campaign, str(amount)])
+                if checkpoint is not None:
+                    checkpoint.write(key, values)
+            for campaign, amount in values:
+                costs[campaign] += Decimal(amount)
             first = last + timedelta(days=1)
     return {
         (item["account"], item["campaign_id"]): {
@@ -191,7 +201,7 @@ async def _campaign_costs(scope, items, start, end, transport):
     }
 
 
-async def _ads_catalog(scope, items, transport):
+async def _ads_catalog(scope, items, transport, *, checkpoint=None, scope_name=None):
     campaigns = {int(item["campaign_id"]): item for item in items}
     headers = _direct_headers(scope)
     catalog = []
@@ -204,28 +214,37 @@ async def _ads_catalog(scope, items, transport):
         offset = 0
         async with _http_client(url, headers, operation="get", transport=transport, direct_campaigns=batch) as client:
             while True:
-                data = await retry_read(_direct_json, url, headers, {
-                    **_AD_PARAMS, "SelectionCriteria": {"CampaignIds": batch}, "Page": {"Offset": offset, "Limit": 500},
-                }, client, max_wait=MAX_RETRY_SECONDS, attempt_timeout=15)
-                _check_direct_result(data, "ads", batch)
-                for ad in data["result"]["Ads"]:
-                    item = campaigns[ad["CampaignId"]]
-                    ad_id = str(ad["Id"])
-                    if not DIRECT_ID.fullmatch(ad_id) or (item["ad_ids"] and ad_id not in item["ad_ids"]):
-                        continue
-                    target = (item["account"], item["campaign_id"], ad_id)
-                    for key in ("TextAd", "ResponsiveAd"):
-                        href = (ad.get(key) or {}).get("Href")
-                        if isinstance(href, str) and _landing_allowed(scope, href):
-                            query = _values_from_url(href)
-                            for param, value in query.items():
-                                query[param] = value.replace("{campaign_id}", target[1]).replace("{ad_id}", target[2])
-                            catalog.append((target, query))
-                more = data["result"].get("LimitedBy")
+                page_key = ("ads-page", scope_name, batch, offset)
+                saved = None if checkpoint is None else checkpoint.read(page_key)
+                if saved is None:
+                    records = []
+                    data = await retry_read(_direct_json, url, headers, {
+                        **_AD_PARAMS, "SelectionCriteria": {"CampaignIds": batch}, "Page": {"Offset": offset, "Limit": 500},
+                    }, client, max_wait=MAX_RETRY_SECONDS, attempt_timeout=15)
+                    _check_direct_result(data, "ads", batch)
+                    for ad in data["result"]["Ads"]:
+                        item = campaigns[ad["CampaignId"]]
+                        ad_id = str(ad["Id"])
+                        if not DIRECT_ID.fullmatch(ad_id) or (item["ad_ids"] and ad_id not in item["ad_ids"]):
+                            continue
+                        target = (item["account"], item["campaign_id"], ad_id)
+                        for key in ("TextAd", "ResponsiveAd"):
+                            href = (ad.get(key) or {}).get("Href")
+                            if isinstance(href, str) and _landing_allowed(scope, href):
+                                query = {key: value for key, value in _values_from_url(href).items() if key in _UTM}
+                                for param, value in query.items():
+                                    query[param] = value.replace("{campaign_id}", target[1]).replace("{ad_id}", target[2])
+                                records.append((target, query))
+                    more = data["result"].get("LimitedBy")
+                else:
+                    records, more = saved
+                if more is not None and (type(more) is not int or more <= offset):
+                    raise ValueError
+                if saved is None and checkpoint is not None:
+                    checkpoint.write(page_key, [records, more])
+                catalog.extend(records)
                 if more is None:
                     break
-                if type(more) is not int or more <= offset:
-                    raise ValueError
                 offset = more
     return catalog
 
@@ -316,7 +335,8 @@ async def _visit_rows(scope, item, counter, keys, first, last, transport, *, by_
             return
 
 
-async def _visit_evidence(scope, item, candidates, earliest, latest, lookback, crm_zone, transport, *, by_roistat=False):
+async def _visit_evidence(scope, item, candidates, earliest, latest, lookback, crm_zone, transport, *, by_roistat=False,
+                          checkpoint=None, progress_matches=None, progress=None):
     if not candidates:
         return []
     zone = ZoneInfo(item["metrika_timezone"])
@@ -332,33 +352,49 @@ async def _visit_evidence(scope, item, candidates, earliest, latest, lookback, c
     for counter in scope.counters.values():
         for offset in range(0, len(client_ids), batch_size):
             ids = client_ids[offset:offset + batch_size]
-            async for client, when, ad, query in _visit_rows(
-                scope, item, counter, ids, first, last, transport, by_roistat=by_roistat,
-            ):
-                visit_time = _timestamp(when, zone)
-                if item["ad_ids"] and ad not in item["ad_ids"]:
-                    ad = ""
-                target = (item["account"], item["campaign_id"], ad)
-                for day, lead_id, row in candidates[client]:
-                    created = _timestamp(row[1], crm_zone)
-                    if visit_time.astimezone(crm_zone).date() < day - timedelta(days=lookback) or visit_time >= created:
-                        continue
-                    methods = set()
-                    if not by_roistat and _utm_match(row, query) and all(
-                        not row[i + 8] or row[i + 8] == query.get(key) for i, key in enumerate(_UTM)
-                    ):
-                        methods.update(("client_id", "utm"))
-                    if row[6] and row[6] == query.get("roistat_visit"):
-                        methods.add("roistat")
-                        if not by_roistat:
-                            methods.add("client_id")
-                    if methods:
-                        matches.append((lead_id, target, methods))
+            key = ("visits", item["account"], item["campaign_id"], counter.id, scope.entry_urls, scope.entry_pages,
+                   first.isoformat(), last.isoformat(), lookback, by_roistat, ids)
+            cached = None if checkpoint is None else checkpoint.read(key)
+            if cached is None:
+                batch = []
+                async for client, when, ad, query in _visit_rows(
+                    scope, item, counter, ids, first, last, transport, by_roistat=by_roistat,
+                ):
+                    visit_time = _timestamp(when, zone)
+                    if item["ad_ids"] and ad not in item["ad_ids"]:
+                        ad = ""
+                    target = (item["account"], item["campaign_id"], ad)
+                    for day, lead_id, row in candidates[client]:
+                        created = _timestamp(row[1], crm_zone)
+                        if visit_time.astimezone(crm_zone).date() < day - timedelta(days=lookback) or visit_time >= created:
+                            continue
+                        methods = set()
+                        if not by_roistat and _utm_match(row, query) and all(
+                            not row[i + 8] or row[i + 8] == query.get(key) for i, key in enumerate(_UTM)
+                        ):
+                            methods.update(("client_id", "utm"))
+                        if row[6] and row[6] == query.get("roistat_visit"):
+                            methods.add("roistat")
+                            if not by_roistat:
+                                methods.add("client_id")
+                        if methods:
+                            batch.append((lead_id, target, methods))
+                if checkpoint is not None:
+                    checkpoint.write(key, [[lead_id, target, sorted(methods)] for lead_id, target, methods in batch])
+            else:
+                batch = [(lead_id, tuple(target), set(methods)) for lead_id, target, methods in cached]
+            if progress_matches is None:
+                matches.extend(batch)
+            else:
+                progress_matches.extend(batch)
+            if progress is not None and (offset // batch_size + 1) % 10 == 0:
+                progress(f"пакетов проверено: {offset // batch_size + 1}")
     return matches
 
 
 async def collect_ad_sources(config, registry, leads, *, project, start, end, zone,
-                             campaign_mode="active", campaign_ids=None, transport=None):
+                             campaign_mode="active", campaign_ids=None, transport=None, budget=48,
+                             checkpoint=None, progress=None):
     sources = AdSources(selection_mode=campaign_mode)
     if registry is None:
         if campaign_ids is not None:
@@ -380,32 +416,87 @@ async def collect_ad_sources(config, registry, leads, *, project, start, end, zo
     if not scopes:
         return sources
 
-    states = {}
-    try:
-        for name, items in scopes.items():
-            candidates = [item for item in items if requested is None or item["campaign_id"] in requested]
-            if candidates:
-                states.update(await _campaign_states(registry.scopes[name], candidates, transport))
-    except Exception:
-        sources.selection_status = "incomplete"
-    else:
-        if campaign_mode == "active" and "UNKNOWN" in states.values():
-            sources.selection_status = "incomplete"
-        else:
-            sources.selection_status = "verified"
-            sources.selected = {key: state for key, state in states.items()
-                                if campaign_mode != "active" or state == "ON"}
+    if budget <= 0:
+        sources.selection_status = "timeout"
+        sources.status.update(direct_spend="timeout", utm="timeout", metrika="timeout")
+        return sources
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + budget
+    direct_limit = asyncio.Semaphore(3)
+    metrika_limit = asyncio.Semaphore(3)
+
+    def emit(source, scope, status):
+        if progress is not None:
+            progress(source, scope, status)
+
+    async def perform(source, scope, action, gate, seconds):
+        emit(source, scope, "start")
+        try:
+            async with gate:
+                result = await asyncio.wait_for(action(), timeout=min(seconds, max(0, deadline - loop.time())))
+        except asyncio.CancelledError:
+            sources.failures.append({"source": source, "scope": scope, "error": "TimeoutError"})
+            raise
+        except Exception as exc:
+            sources.failures.append({"source": source, "scope": scope, "error": type(exc).__name__})
+            emit(source, scope, type(exc).__name__)
+            return None
+        emit(source, scope, "done")
+        return result
+
+    async def bounded(jobs, timeout):
+        tasks = [asyncio.create_task(job) for job in jobs]
+        if not tasks:
+            return []
+        try:
+            await asyncio.wait(tasks, timeout=max(0, timeout))
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+        return [None if isinstance(result, BaseException) else result for result in results]
+
+    async def cached(key, operation, encode=lambda value: value, decode=lambda value: value):
+        if checkpoint is None:
+            return await operation()
+        data = checkpoint.read(key)
+        if data is not None:
+            emit(key[0], str(key[1]), "reused")
+            return decode(data)
+        value = await operation()
+        checkpoint.write(key, encode(value))
+        return value
+
+    def pack_pairs(mapping):
+        return [[*key, value] for key, value in mapping.items()]
+
+    def unpack_pairs(rows):
+        return {(account, campaign): value for account, campaign, value in rows}
+
+    async def read_states(name, rows):
+        return await perform("selection", name, lambda: cached(
+            ("selection", name, [item["campaign_id"] for item in rows]),
+            lambda: _campaign_states(registry.scopes[name], rows, transport), pack_pairs, unpack_pairs,
+        ), direct_limit, min(30, budget / 3))
+
+    state_jobs = []
+    for name, items in scopes.items():
+        items_for_states = [item for item in items if requested is None or item["campaign_id"] in requested]
+        if items_for_states:
+            state_jobs.append(read_states(name, items_for_states))
+    state_results = await bounded(state_jobs, min(30, budget / 3))
+    states = {key: state for result in state_results if result for key, state in result.items()}
+    failed_selection = any(result is None for result in state_results)
+    unknown_states = campaign_mode == "active" and "UNKNOWN" in states.values()
+    sources.selection_status = "incomplete" if failed_selection or unknown_states else "verified"
+    sources.selected = {key: state for key, state in states.items() if campaign_mode != "active" or state == "ON"}
 
     campaign_projects = defaultdict(set)
     for item in config["campaigns"]:
         campaign_projects[item["campaign_id"]].add(item["project"])
-    utm_ok = visit_ok = True
-    spend_ok = sources.selection_status == "verified"
-    visit_configured = False
-    catalog = []
-    visits = []
-    candidates = defaultdict(list)
-    roistat_candidates = defaultdict(list)
+    catalog, visits = [], []
+    candidates, roistat_candidates = defaultdict(list), defaultdict(list)
     current = {}
     for lead_id, variants in leads.items():
         if len(variants) == 1 and not lead_id.startswith("\x00"):
@@ -416,56 +507,87 @@ async def collect_ad_sources(config, registry, leads, *, project, start, end, zo
                     candidates[row[7]].append((day, lead_id, row))
                 elif DECIMAL.fullmatch(row[6]):
                     roistat_candidates[row[6]].append((day, lead_id, row))
-    for name, items in scopes.items():
+
+    async def read_spend(name, items):
+        result = await perform("direct_spend", name, lambda: cached(
+            ("direct_spend", name, start.isoformat(), end.isoformat(), [item["campaign_id"] for item in items]),
+            lambda: _campaign_costs(registry.scopes[name], items, start, end, transport,
+                                    checkpoint=checkpoint, scope_name=name), pack_pairs, unpack_pairs,
+        ), direct_limit, 90)
+        if result is not None:
+            sources.spend.update(result)
+
+    async def read_catalog(name, items):
+        result = await perform("utm", name, lambda: cached(
+            ("utm", name, [item["campaign_id"] for item in items]),
+            lambda: _ads_catalog(registry.scopes[name], items, transport, checkpoint=checkpoint, scope_name=name),
+        ), direct_limit, 120)
+        if result is not None:
+            catalog.extend(result)
+
+    async def read_visits(item, route):
+        name = route["scope"]
         scope = registry.scopes[name]
+        key = item["account"], item["campaign_id"]
+        coverage = sources.metrika_coverage.get(key)
+        if not scope.valid_from <= start <= end <= scope.valid_to and coverage is not None:
+            reasons = coverage["reasons"]
+            reasons["period_not_fully_covered"] = reasons.get("period_not_fully_covered", 0) + 1
+            if coverage["status"] != "unavailable":
+                coverage["status"] = "partial"
+        if max(start, scope.valid_from) > min(end, scope.valid_to):
+            return
+        async def route_visits():
+            for by_roistat, keys in ((False, candidates), (True, roistat_candidates)):
+                # Stream completed batches into the result even if a later request times out.
+                result = await _visit_evidence(
+                    scope, {**item, "metrika_timezone": route["timezone"]}, keys, start, end,
+                    config.get("visit_lookback_days", 7), zone, transport, by_roistat=by_roistat,
+                    checkpoint=checkpoint, progress_matches=visits,
+                    progress=(lambda message: emit("metrika", name, message)) if progress else None,
+                )
+                visits.extend(result)
+            return True
+
+        done = False
+        try:
+            done = await perform("metrika", name, route_visits, metrika_limit, 180)
+        finally:
+            if not done and coverage is not None:
+                reasons = coverage["reasons"]
+                reasons["route_request_failed"] = reasons.get("route_request_failed", 0) + 1
+                if coverage["status"] != "unavailable":
+                    coverage["status"] = "partial"
+
+    spend_jobs, catalog_jobs, selected_routes, other_routes = [], [], [], []
+    for name, items in scopes.items():
         selected = [item for item in items if (item["account"], item["campaign_id"]) in sources.selected]
         single_product = [item for item in selected if len(campaign_projects[item["campaign_id"]]) == 1]
-        if len(single_product) != len(selected):
-            spend_ok = False
         if single_product:
-            try:
-                sources.spend.update(await _campaign_costs(scope, single_product, start, end, transport))
-            except Exception:
-                spend_ok = False
-        if current:
-            try:
-                catalog.extend(await _ads_catalog(scope, items, transport))
-            except Exception:
-                utm_ok = False
+            spend_jobs.append(read_spend(name, single_product))
+        if any(all(row[8:11]) for row in current.values()):
+            catalog_jobs.append(read_catalog(name, items))
         for item in items:
             key = item["account"], item["campaign_id"]
             coverage = item.get("metrika_coverage")
-            reasons = dict(coverage["reasons"]) if coverage else {}
-            route_status = coverage["status"] if coverage else "ready"
-            for route in metrika_route_specs(item):
-                visit_configured = True
-                metrika_scope = registry.scopes[route["scope"]]
-                if not metrika_scope.valid_from <= start <= end <= metrika_scope.valid_to:
-                    reasons["period_not_fully_covered"] = reasons.get("period_not_fully_covered", 0) + 1
-                    route_status = "partial"
-                if max(start, metrika_scope.valid_from) > min(end, metrika_scope.valid_to):
-                    continue
-                try:
-                    for by_roistat, keys in ((False, candidates), (True, roistat_candidates)):
-                        visits.extend(await _visit_evidence(
-                            metrika_scope, {**item, "metrika_timezone": route["timezone"]}, keys, start, end,
-                            config.get("visit_lookback_days", 7), zone, transport, by_roistat=by_roistat,
-                        ))
-                except Exception:
-                    reasons["route_request_failed"] = reasons.get("route_request_failed", 0) + 1
-                    route_status = "partial"
-            if key in sources.selected and (coverage is not None or reasons):
-                sources.metrika_coverage[key] = {"status": route_status, "reasons": reasons}
-                if route_status in {"partial", "unavailable"}:
-                    visit_ok = False
+            routes = metrika_route_specs(item)
+            if key in sources.selected and (coverage is not None or routes):
+                sources.metrika_coverage[key] = ({"status": coverage["status"], "reasons": dict(coverage["reasons"])}
+                                                 if coverage else {"status": "ready", "reasons": {}})
+            jobs = selected_routes if key in sources.selected else other_routes
+            jobs.extend(read_visits(item, route) for route in routes)
 
+    await bounded(spend_jobs + catalog_jobs + selected_routes + other_routes, deadline - loop.time())
+    failed = {item["source"] for item in sources.failures}
+    spend_ok = sources.selection_status == "verified" and sources.spend.keys() == sources.selected.keys()
     sources.status["direct_spend"] = (
         "available" if sources.selected else "no_campaigns"
-    ) if spend_ok and sources.spend.keys() == sources.selected.keys() else "incomplete"
-    sources.status["utm"] = "available" if utm_ok else "incomplete"
-    if visit_configured or sources.metrika_coverage:
-        sources.status["metrika"] = "available" if visit_ok else "incomplete"
-    if utm_ok:
+    ) if spend_ok else "incomplete"
+    sources.status["utm"] = "incomplete" if "utm" in failed else "available"
+    if selected_routes or other_routes or sources.metrika_coverage:
+        partial = any(coverage["status"] in {"partial", "unavailable"} for coverage in sources.metrika_coverage.values())
+        sources.status["metrika"] = "incomplete" if "metrika" in failed or partial else "available"
+    if "utm" not in failed:
         for lead_id, row in current.items():
             for target in _utm_targets(row, catalog):
                 sources.evidence[lead_id][target].add("utm")

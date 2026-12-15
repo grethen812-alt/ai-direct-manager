@@ -138,7 +138,7 @@ class AuditorPartialCoverageTest(unittest.IsolatedAsyncioTestCase):
         selected = {("demo-cab", "101"): "ON", ("demo-cab", "102"): "ON"}
         spend = {("demo-cab", "101"): {"amount": "10", "currency": "RUB", "vat": "included"}}
 
-        async def visits(scope, item, *_args, by_roistat):
+        async def visits(scope, item, *_args, by_roistat, **_kwargs):
             if scope is bad:
                 raise TimeoutError
             if scope is good and not by_roistat:

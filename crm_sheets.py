@@ -20,7 +20,8 @@ from mcp.server import Server
 from mcp.server.stdio import stdio_server
 from mcp.types import CallToolResult, TextContent, Tool, ToolAnnotations
 
-from crm_ad_sources import AdSources, collect_ad_sources
+from crm_ad_sources import collect_ad_sources
+from crm_audit_periods import Period, snapshot_coverage
 from crm_leads import (
     CRMError, LEADS, MANIFEST, _day, check_header, lead_report, parse_manifest,
     parsed_leads, validate_config, validate_source_dictionary,
@@ -278,9 +279,13 @@ async def _values(client, spreadsheet_id, headers, *ranges):
     return result
 
 
-async def _read_table(client, spreadsheet_id, headers, sheet, columns, count):
+async def _read_table(client, spreadsheet_id, headers, sheet, columns, count, *, read_values=None):
+    async def live_values(*ranges):
+        return await _values(client, spreadsheet_id, headers, *ranges)
+
+    values = read_values or live_values
     last_column = chr(ord("A") + len(columns) - 1)
-    [header] = await _values(client, spreadsheet_id, headers, f"{sheet}!A1:{last_column}1")
+    [header] = await values(f"{sheet}!A1:{last_column}1")
     if len(header) != 1:
         raise CRMError("Не найден заголовок подготовленной таблицы CRM.")
     check_header(header[0], columns)
@@ -288,7 +293,7 @@ async def _read_table(client, spreadsheet_id, headers, sheet, columns, count):
     windows = [(start, min(start + _PAGE_ROWS - 1, count + 1)) for start in range(2, count + 2, _PAGE_ROWS)]
     for offset in range(0, len(windows), 4):
         batch = windows[offset:offset + 4]
-        pages = await _values(client, spreadsheet_id, headers, *(
+        pages = await values(*(
             f"{sheet}!A{start}:{last_column}{end}" for start, end in batch
         ))
         for (start, end), page in zip(batch, pages):
@@ -296,52 +301,101 @@ async def _read_table(client, spreadsheet_id, headers, sheet, columns, count):
                 raise CRMError("Число строк CRM не совпадает с опубликованным срезом.")
             rows.extend(page)
     sentinel = count + 2
-    [extra] = await _values(client, spreadsheet_id, headers, f"{sheet}!A{sentinel}:{last_column}{sentinel}")
+    [extra] = await values(f"{sheet}!A{sentinel}:{last_column}{sentinel}")
     if extra:
         raise CRMError("Число строк CRM не совпадает с опубликованным срезом.")
     return rows
 
 
-async def _report(settings, args, transport):
+async def read_crm_snapshot(settings, cfg, start, end, transport=None, *, checkpoint=None, progress=None):
+    """Read manifest and each page once per immutable control snapshot."""
+    def check_manifest(rows):
+        manifest = parse_manifest(rows, cfg["dictionary_version"])
+        period = manifest[1]
+        if not period[0] <= start <= end <= period[1]:
+            raise CRMError("Запрос выходит за пределы разрешённого проекта или периода.")
+        return manifest
+
+    spreadsheet_id = cfg["spreadsheet_id"]
+    a1 = f"manifest!A1:B{len(MANIFEST) + 1}"
+
+    async def read_pages(before, manifest, client=None, headers=None):
+        manifest_key = sha256(json.dumps(before, ensure_ascii=False).encode()).hexdigest()
+
+        async def values(*ranges):
+            key = ("crm-page", manifest_key, ranges)
+            cached = None if checkpoint is None else checkpoint.read(key)
+            if cached is not None:
+                if progress:
+                    progress("CRM", ranges[0], "reused")
+                return cached
+            if client is None:
+                raise CRMError("Контрольный срез CRM сохранён не полностью.")
+            if progress:
+                progress("CRM", ranges[0], "start")
+            result = await _values(client, spreadsheet_id, headers, *ranges)
+            if checkpoint is not None:
+                for name, rows in zip(ranges, result):
+                    first, last = map(int, re.findall(r"\d+", name))
+                    expected = 0 if first == manifest[4] + 2 else last - first + 1
+                    if len(rows) != expected:
+                        raise CRMError("Число строк CRM не совпадает с опубликованным срезом.")
+                checkpoint.write(key, result)
+            return result
+        return await _read_table(client, spreadsheet_id, headers, "leads", LEADS, manifest[4], read_values=values)
+
+    saved = None if checkpoint is None else checkpoint.read(("crm-published",))
+    if saved is not None:
+        manifest = check_manifest(saved)
+        rows = await read_pages(saved, manifest)
+    else:
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        tls.load_verify_locations(cafile=certifi.where())
+        async with httpx.AsyncClient(
+            transport=transport, timeout=15, trust_env=False, follow_redirects=False,
+            verify=tls, headers={"Accept-Encoding": "identity"},
+        ) as client:
+            token = await _access_token(client, settings)
+            headers = {"Authorization": f"Bearer {token}"}
+            if progress:
+                progress("CRM", "manifest", "start")
+            [before] = await _values(client, spreadsheet_id, headers, a1)
+            manifest = check_manifest(before)
+            rows = await read_pages(before, manifest, client, headers)
+            [after] = await _values(client, spreadsheet_id, headers, a1)
+            if before != after:
+                raise CRMError("Срез CRM изменился во время чтения. Повторите после публикации.")
+        if checkpoint is not None:
+            checkpoint.write(("crm-published",), before)
+    return manifest, parsed_leads(cfg, rows, manifest[2], manifest[1])
+
+
+async def _report(settings, args, transport, *, snapshot=None, checkpoint=None, progress=None, budget=85,
+                  include_roistat=True):
     cfg, source_dictionary, _ = settings.source_configuration(args.get("source_dictionary_version"))
     start, end = _day(args["date_from"]), _day(args["date_to"])
     ids = args.get("campaign_ids")
     mode = "explicit" if ids is not None else args.get("campaign_mode", "active")
     if args["project"] not in cfg["projects"].values() or start > end or type(args.get("review_offset", 0)) is not int:
         raise CRMError("Запрос выходит за пределы разрешённого проекта или периода.")
-    tls = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
-    tls.load_verify_locations(cafile=certifi.where())
-    async with httpx.AsyncClient(
-        transport=transport, timeout=15, trust_env=False, follow_redirects=False,
-        verify=tls, headers={"Accept-Encoding": "identity"},
-    ) as client:
-        token = await _access_token(client, settings)
-        headers = {"Authorization": f"Bearer {token}"}
-        spreadsheet_id = cfg["spreadsheet_id"]
-        range_manifest = f"manifest!A1:B{len(MANIFEST) + 1}"
-        [before] = await _values(client, spreadsheet_id, headers, range_manifest)
-        manifest = parse_manifest(before, cfg["dictionary_version"])
-        _, period, zone, _, lead_count = manifest
-        if not period[0] <= start <= end <= period[1]:
-            raise CRMError("Запрос выходит за пределы разрешённого проекта или периода.")
-        rows = await _read_table(client, spreadsheet_id, headers, "leads", LEADS, lead_count)
-        [after] = await _values(client, spreadsheet_id, headers, range_manifest)
-        if before != after:
-            raise CRMError("Срез CRM изменился во время чтения. Повторите после публикации.")
-    leads = parsed_leads(cfg, rows, zone, period)
-    try:
-        sources = await asyncio.wait_for(collect_ad_sources(
-            cfg, settings.registry, leads, project=args["project"], start=start, end=end,
-            zone=zone, campaign_mode=mode, campaign_ids=ids, transport=transport,
-        ), timeout=60)
-    except asyncio.TimeoutError:
-        sources = AdSources(
-            status=dict.fromkeys(("direct_spend", "utm", "metrika"), "timeout"),
-            selection_mode=mode, selection_status="timeout",
-        )
+    clock = asyncio.get_running_loop().time
+    deadline = clock() + budget
+    manifest, leads = snapshot or await read_crm_snapshot(settings, cfg, start, end, transport)
+    zone = manifest[2]
+    sources = await collect_ad_sources(
+        cfg, settings.registry, leads, project=args["project"], start=start, end=end,
+        zone=zone, campaign_mode=mode, campaign_ids=ids, transport=transport,
+        budget=min(180 if checkpoint is not None else 48, deadline - clock() - 3),
+        checkpoint=checkpoint, progress=progress,
+    )
     report = lead_report(cfg, manifest, leads, sources, settings.review_key, project=args["project"],
                          date_from=args["date_from"], date_to=args["date_to"],
                          review_offset=args.get("review_offset", 0))
+    crm_period, exported = manifest[1], manifest[3]
+    local_export = exported.astimezone(zone) if isinstance(exported, datetime) else exported
+    report["coverage"]["crm_period"] = snapshot_coverage(
+        Period(start, end), *crm_period, local_export, datetime.now(zone).date(),
+    )
     if source_dictionary is not None:
         report["source_dictionary"] = source_dictionary
     # The commissioning CLI uses Settings from this module; import its reusable read path lazily.
@@ -349,13 +403,25 @@ async def _report(settings, args, transport):
 
     from crm_metrika_goal_reports import collect_goal_report
 
+    async def acquire_supplement(job):
+        try:
+            return await asyncio.wait_for(job, timeout=max(0, deadline - clock() - 1))
+        except asyncio.TimeoutError:
+            return {"status": "timeout"}
+
+    async def roistat():
+        return (await _roistat_visits(settings, args["project"], start, end, zone, transport)
+                if include_roistat else {"status": "deferred"})
+
     report["roistat"], report["metrika_candidates"], goal_report = await asyncio.gather(
-        _roistat_visits(settings, args["project"], start, end, zone, transport),
-        audit_candidates(cfg, settings.registry, args["project"], start, end, sources.selected, transport,
-                         active_only=mode == "active"),
-        collect_goal_report(settings.metrika_goal_dictionary, cfg, settings.registry,
-                            args["project"], start, end, sources.selected, transport),
+        acquire_supplement(roistat()),
+        acquire_supplement(audit_candidates(cfg, settings.registry, args["project"], start, end,
+                                            sources.selected, transport, active_only=mode == "active")),
+        acquire_supplement(collect_goal_report(settings.metrika_goal_dictionary, cfg, settings.registry,
+                                                args["project"], start, end, sources.selected, transport, checkpoint=checkpoint)),
     )
+    if sources.failures:
+        report["coverage"]["source_failures"] = sources.failures
     if report["roistat"]["status"] != "available":
         report["coverage"]["limitations"].append({"source": "roistat", "status": report["roistat"]["status"]})
     if settings.metrika_goal_dictionary is not None:
