@@ -85,7 +85,8 @@ async def goal_reaches(scope, counter, campaign, ids, start, end, transport):
     return list(map(int, metrics))
 
 
-async def collect_goal_report(path, config, registry, project, start, end, selected, transport, *, deadline=15, checkpoint=None):
+async def collect_goal_report(path, config, registry, project, start, end, selected, transport, *, deadline=15,
+                              checkpoint=None, previous=None):
     if not path or registry is None:
         return {"status": "not_configured"}
     try:
@@ -100,6 +101,12 @@ async def collect_goal_report(path, config, registry, project, start, end, selec
               "aggregation": "per_campaign_counter_goal_only", "landing_partitions_are_separate": True, "lead_source": "crm",
               "campaigns_without_route": uncovered, "campaign_counter_pairs_without_goal_list": missing_lists,
               "goals": [{**goal, "status": "pending"} for _, _, goal, _, _ in goals.values()]}
+    def identity(row):
+        return tuple(str(row[key]) for key in ("account", "campaign_id", "scope", "counter_id", "goal_id",
+                                                "date_from", "date_to"))
+
+    prior = {identity(row): row["reaches"] for row in (previous or {}).get("goals", [])
+             if row.get("status") == "available" and type(row.get("reaches")) is int and row["reaches"] >= 0}
     batches = {}
     for entry, (scope, counter, _, first, last) in zip(result["goals"], goals.values()):
         key = entry["account"], entry["campaign_id"], entry["scope"], counter.id, first, last
@@ -116,12 +123,21 @@ async def collect_goal_report(path, config, registry, project, start, end, selec
                            first.isoformat(), last.isoformat(), ids)
                     values = None if checkpoint is None else checkpoint.read(key)
                     if values is None:
-                        values = await goal_reaches(scope, counter, campaign, ids, first, last, transport)
+                        positions = [index for index, entry in enumerate(entries) if identity(entry) not in prior]
+                        values = [prior.get(identity(entry)) for entry in entries]
+                        if positions:
+                            fetched = await goal_reaches(scope, counter, campaign, [ids[i] for i in positions],
+                                                         first, last, transport)
+                            for index, count in zip(positions, fetched, strict=True):
+                                values[index] = count
                         if checkpoint is not None:
                             checkpoint.write(key, values)
                 except (httpx.HTTPError, UpstreamError, ValueError, OverflowError, TypeError, KeyError, asyncio.TimeoutError):
                     for entry in entries:
-                        entry["status"] = "unavailable"
+                        if identity(entry) in prior:
+                            entry.update(status="available", reaches=prior[identity(entry)])
+                        else:
+                            entry["status"] = "unavailable"
                 else:
                     for entry, value in zip(entries, values):
                         entry.update(status="available", reaches=value)

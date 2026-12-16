@@ -8,7 +8,7 @@ import re
 import stat
 import sys
 import tempfile
-from collections import defaultdict
+from collections import Counter, defaultdict
 from html import escape
 from pathlib import Path
 from urllib.parse import quote
@@ -16,9 +16,12 @@ from urllib.parse import quote
 from crm_ad_sources import collect_ad_sources
 from crm_audit_periods import month_period
 from crm_contractor_history import parse_history
+from crm_context_enrichment import enrich_product
+from crm_context_roistat import apply_reviewed_links
 from crm_control_resume import Checkpoint, _digest, private_dir
 from crm_leads import CRMError, lead_report, validate_config
 from crm_metrika_discover import _save_json, _state_json
+from crm_metrika_goal_reports import collect_goal_report
 from crm_month_inventory import read_month_file
 from crm_month_report import _PRODUCTS, divide, numeric, sum_known
 from crm_sheets import Settings, _unique_pairs, read_crm_snapshot
@@ -118,7 +121,8 @@ def aggregate(rows):
     return metric_row({}, values)
 
 
-def rows_for_product(project, period, delivered, audited, findings, registry, history, config, replay):
+def rows_for_product(project, period, delivered, audited, findings, registry, history, config, replay, extra=None):
+    extra = extra or {}
     roles = crm_roles(config)
     exact = {(row["account"], str(row["campaign_id"])): row for row in replay["attribution"]["campaigns"]}
     observed = replay["confirmed_campaigns"]
@@ -140,19 +144,30 @@ def rows_for_product(project, period, delivered, audited, findings, registry, hi
     for saved in delivered:
         key = saved["account"], str(saved["campaign_id"])
         metadata = campaign_data.get(key, {})
+        observed_settings = extra.get("settings", {}).get(key[1], {})
         row = metric_row({
-            **identity(key[0]), "campaign": key[1], "currency": metadata.get("currency"),
+            **identity(key[0]), "campaign": key[1], "currency": metadata.get("currency") or extra.get("currency", {}).get(key[0]),
             "cost": numeric(saved.get("cost")), "impressions": numeric(saved.get("impressions")),
             "clicks": numeric(saved.get("clicks")), "goal_details": goals[key], "ad_details": exact.get(key, {}).get("ads"),
         }, crm_values(exact.get(key, {}), observed.get(key, {}), roles))
         row["optimization"] = sorted({str(goal["goal_id"]) for goal in goals[key]
                                       if goal.get("used_for_optimization") is True and not goal.get("period_partial")}) or None
+        row["current_settings"] = observed_settings
+        row["placement"] = extra.get("placement", {}).get(key[1])
+        if observed_settings.get("observed_at"):
+            for field, _ in CAMPAIGN_SETTINGS:
+                value = observed_settings.get(field)
+                if row.get(field) is None and value is not None:
+                    value = ", ".join(map(str, value)) if isinstance(value, list) else value
+                    row[field] = f'{value} (на {observed_settings["observed_at"]})'
         for field, group in (("direct_goals", "direct_conversions"), ("deal_goals", "deals")):
             if any(goal["group"] == group and goal.get("status") == "available" for goal in goals[key]):
                 row[field] = "См. детализацию"
         campaigns.append(row)
         by_account[key[0]].append(row)
         missing = [field for field, _ in CAMPAIGN_SETTINGS if row.get(field) is None]
+        missing.extend(f"historical_{field}" for field, _ in CAMPAIGN_SETTINGS if observed_settings.get(field) is not None
+                       and isinstance(row.get(field), str) and row[field].endswith(f'(на {observed_settings["observed_at"]})'))
         missing.extend(field for field in ("cost", "currency", "impressions", "clicks") if row.get(field) is None)
         missing.extend(name for name in ("ad_details", "search_queries", "network_placements") if not row.get(name))
         missing_goals = [{field: goal[field] for field in ("counter_id", "goal_id", "scope", "date_from", "date_to", "status")}
@@ -184,17 +199,29 @@ def rows_for_product(project, period, delivered, audited, findings, registry, hi
         detail = {**identity(key[0]), "campaign": key[1], "visit_evidence": check_rows, "visits": value,
                   "goal_details": scoped_goals[page_key],
                   **crm_values({}, replay["confirmed_landings"].get(page_key, {}), roles)}
+        campaign_row = next(row for row in campaigns if row["campaign"] == key[1])
+        detail.update({field: campaign_row.get(field) for field, _ in CAMPAIGN_SETTINGS})
         by_page[landing].append(detail)
 
-    contractors = [{**aggregate(items), **identity(account)} for account, items in sorted(by_account.items())]
+    contractors = []
+    for account, items in sorted(by_account.items()):
+        value = aggregate(items)
+        confirmed = replay.get("confirmed_accounts", {}).get(account, {})
+        if confirmed.get("gross_leads", 0) > (value.get("gross_leads") or value["lower_bounds"].get("gross_leads", 0)):
+            value.update(crm_values({}, confirmed, roles))
+            value = metric_row({}, value)
+        contractors.append({**value, **identity(account)})
     totals = [
         {"contractor": f"Итого · {contractor}", **aggregate([row for row in contractors if row["contractor"] == contractor])}
         for contractor in sorted({row["contractor"] for row in contractors if row["contractor"]})
     ]
     landings = []
     for (domain, path), details in sorted(by_page.items()):
+        measures = extra.get("pages", {}).get((domain, path), {})
+        current = extra.get("content", {}).get((domain, path), {})
         landings.append({"landing": domain + path, "landing_url": safe_landing(domain, path),
                          "visits": details[0]["visits"] if len(details) == 1 else None,
+                         **measures, "current_content": current,
                          "direct_goals": "См. детализацию" if any(
                              goal["group"] == "direct_conversions" and goal.get("status") == "available"
                              for detail in details for goal in detail["goal_details"]
@@ -288,7 +315,7 @@ class RequiredCRMCheckpoint(Checkpoint):
 
 
 async def build(directory, period, source_directory, stage_directory, contractors, *, source_version, stage_version,
-                original_profile):
+                original_profile, repair=False, roistat_evidence=None):
     check_inputs(directory, source_directory, stage_directory, contractors, source_version, stage_version)
     private_dir(directory)
     private_dir(directory.parent)
@@ -311,13 +338,23 @@ async def build(directory, period, source_directory, stage_directory, contractor
     cache = Checkpoint(directory, [_digest([2, original_registry, original_profile, period.as_dict(), config,
                                            revision, policy, prior_access, previous_goals]), "month"])
     compiled = _state_json(directory / "registry.json")
-    registry = offline_registry(compiled, "auditor-routes")
+    if repair:
+        try:
+            registry = Registry(_load_scopes(compiled, "auditor-routes", os.environ))
+        except KeyError as exc:
+            missing = str(exc.args[0])
+            if re.fullmatch(r"YD_[A-Z0-9_]+", missing):
+                raise CRMError(f"Не загружена переменная действующего профиля: {missing}.") from None
+            raise
+    else:
+        registry = offline_registry(compiled, "auditor-routes")
     compiled_config = _state_json(directory / "crm-config.json")
     effective, stage_revision = settings.stage_configuration(compiled_config, stage_version)
     summary = read_month_file(directory / "summary.json", period, nested=True)
     deliveries = read_month_file(directory / "delivery.json", period, nested=True)["campaigns"]
     findings = read_month_file(directory / "metrika-visits.json", period)["findings"]
     history = parse_history(_state_json(contractors))
+    reviewed = _state_json(roistat_evidence) if roistat_evidence else None
     result = {"period": period.as_dict(), "stage_dictionary": stage_revision, "source_dictionary": revision,
               "failed_batches": summary.get("failed_batches", {}), "products": {}}
     for project in sorted(set(config["projects"].values())):
@@ -332,15 +369,35 @@ async def build(directory, period, source_directory, stage_directory, contractor
         sources = await collect_ad_sources(
             compiled_config, registry, leads, project=project, start=period.start, end=period.end, zone=manifest[2],
             campaign_mode="delivered", campaign_ids=sorted({key[1] for key in campaign_data}),
-            budget=180, checkpoint=cache, delivery=campaign_data, cache_only=True,
+            budget=180, checkpoint=cache, delivery=campaign_data, cache_only=not repair, track_landings=repair,
             delivery_partial=bool(result["failed_batches"].get("direct")),
         )
+        product_findings = [row for row in findings if row["product"] == project]
+        extra = None
+        saved_audit = bool(audit)
+        if repair and campaign_data:
+            print(f"[Дополнение] {project} · Метрика и настройки", flush=True)
+            previous = audit.get("metrika_goals", {})
+            goal_report = await collect_goal_report(directory / "metrika-goal-dictionary.json", compiled_config,
+                                                    registry, project, period.start, period.end, sources.selected,
+                                                    None, deadline=120, checkpoint=cache, previous=previous)
+            if goal_report.get("goals"):
+                audit = {**audit, "metrika_goals": goal_report}
+            extra = await enrich_product(compiled_config, registry, project, period, campaign_data, product_findings,
+                                         audit.get("metrika_goals", {}).get("goals", []), cache)
+            for (account, _), spend in sources.spend.items():
+                if not spend["currency"] and account in extra["currency"]:
+                    spend["currency"] = extra["currency"][account]
+        if reviewed is not None:
+            apply_reviewed_links(reviewed, project, period, compiled_config, registry, leads, sources, manifest[2])
         replay = lead_report(effective, manifest, leads, sources, "0" * 64, project=project, **period.as_dict(),
                              confirmed_breakdowns=True)
-        product = rows_for_product(project, period, delivered, audit, [row for row in findings if row["product"] == project],
-                                   compiled, history, effective, replay)
+        product = rows_for_product(project, period, delivered, audit, product_findings, compiled, history, effective, replay, extra)
         product["attribution_gaps"] = sources.failures
-        product["saved_audit"] = bool(audit)
+        product["enrichment_gaps"] = extra["failures"] if extra else []
+        if reviewed is None and repair:
+            product["enrichment_gaps"].append({"source": "roistat", "reason": "reviewed_primary_visit_links_unavailable"})
+        product["saved_audit"] = saved_audit
         result["products"][project] = product
     return result
 
@@ -420,6 +477,10 @@ def render(kind, result):
                                             ("visit_reason", "Статус измерения")), detail["visit_evidence"]))
                     if detail["goal_details"]:
                         parts.append(goal_table(detail["goal_details"]))
+                content = row.get("current_content") or {}
+                if content.get("current_h1") or content.get("current_cta"):
+                    parts.append(f'<p>Текущее содержание на {escape(content["observed_at"])}.</p>')
+                    parts.append(table((("current_h1", "Заголовок страницы"), ("current_cta", "Текст кнопки")), [content]))
                 parts.append("</details>")
         summary = table(CRM_COLUMNS, [data["crm_project"]])
         if data["attribution_gaps"] or not data["saved_audit"]:
@@ -443,7 +504,7 @@ details{margin:1rem 0}summary{cursor:pointer}
 def goal_table(goals):
     return table((("counter_id", "Счётчик"), ("goal_id", "Цель"), ("group", "Группа"), ("scope", "Область"),
                   ("date_from", "Начало"), ("date_to", "Конец"), ("reaches", "Достижения"),
-                  ("status", "Доступность")), goals)
+                  ("classification", "Классификация"), ("reason", "Основание"), ("status", "Доступность")), goals)
 
 
 def main():
@@ -457,6 +518,8 @@ def main():
     parser.add_argument("--original-profile", default="auditor-routes")
     parser.add_argument("--contractors", required=True, type=Path)
     parser.add_argument("--initialize-contractors", action="store_true", help="Read initial contractor history from stdin")
+    parser.add_argument("--repair-missing", action="store_true", help="Use current read-only authorization for cache misses")
+    parser.add_argument("--roistat-evidence", type=Path, help="Private reviewed primary Roistat visits")
     args = parser.parse_args()
     try:
         if not re.fullmatch(r"[0-9]{4}-(?:0[1-9]|1[0-2])", args.month):
@@ -469,10 +532,11 @@ def main():
         data = asyncio.run(build(
             args.directory, month_period(*map(int, args.month.split("-"))), args.source_directory,
             args.stage_directory, args.contractors, source_version=args.source_version,
-            stage_version=args.stage_version, original_profile=args.original_profile,
+            stage_version=args.stage_version, original_profile=args.original_profile, repair=args.repair_missing,
+            roistat_evidence=args.roistat_evidence,
         ))
         gaps = {"period": data["period"], "failed_batches": data["failed_batches"],
-                "products": {project: {key: row[key] for key in ("gaps", "landing_gaps", "attribution_gaps", "saved_audit")}
+                "products": {project: {key: row[key] for key in ("gaps", "landing_gaps", "attribution_gaps", "enrichment_gaps", "saved_audit")}
                              for project, row in data["products"].items()}}
         _save_json(args.directory / "context-data-gaps.json", gaps)
         # Stored numbers stay decimal throughout calculation. JSON uses strings for decimal values.
@@ -489,6 +553,12 @@ def main():
         for project, row in data["products"].items():
             print(f'{project}: {len(row["campaigns"])} кампаний; '
                   f'{len(row["landings"])} посадочных; {len(row["attribution_gaps"])} пробелов чтения атрибуции.')
+            if args.repair_missing:
+                reasons = Counter(f'{item["source"]}/{item["reason"]}' for item in row["enrichment_gaps"])
+                print(f'  Валюта подтверждена у {sum(bool(entry.get("currency")) for entry in row["campaigns"])} кампаний; '
+                      f'визиты доступны у {sum(entry.get("visits") is not None for entry in row["landings"])} посадочных.')
+                if reasons:
+                    print("  Оставшиеся причины: " + ", ".join(f"{name}={count}" for name, count in sorted(reasons.items())))
         print("Готовы три HTML-отчёта и context-data-gaps.json.")
     except CRMError as exc:
         parser.exit(1, f"{exc}\n")

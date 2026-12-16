@@ -393,6 +393,7 @@ def lead_report(config, manifest_data, leads, sources, review_key, *, project, d
     ad_counts = defaultdict(Counter)
     campaign_stages, landing_counts = defaultdict(Counter), defaultdict(Counter)
     landing_stages = defaultdict(Counter)
+    account_counts, account_stages = defaultdict(Counter), defaultdict(Counter)
     selected_totals = Counter()
     outside_selection = Counter()
     without_campaign = {channel: Counter() for channel in CHANNELS}
@@ -441,6 +442,14 @@ def lead_report(config, manifest_data, leads, sources, review_key, *, project, d
             continue
         evidence = sources.evidence.get(lead_id, {})
         channel, match, target = _match(source_channel, row, evidence)
+        if confirmed_breakdowns:
+            accounts = sources.account_evidence.get(lead_id, set()) | {key[0] for key in evidence}
+            if len(accounts) > 1:
+                target, match = None, "ambiguous"
+            if len(accounts) == 1 and source_channel != "non_advertising":
+                account = next(iter(accounts))
+                _increment(account_counts[account], category, stage, config)
+                account_stages[account][stage] += 1
         if row[7] is None:
             review.append({"lead_ref": review_ref(review_key, lead_id), "reason": "invalid_client_id"})
         elif match != "matched" and not (channel == "non_advertising" and not evidence):
@@ -581,6 +590,10 @@ def lead_report(config, manifest_data, leads, sources, review_key, *, project, d
                      "campaign_spend_available": bool(spend_by_campaign)},
     }
     if confirmed_breakdowns:
+        result["confirmed_accounts"] = {
+            key: {**_metrics(counts), "stage_counts": dict(account_stages[key])}
+            for key, counts in account_counts.items()
+        }
         result["confirmed_campaigns"] = {
             key: {**_metrics(counts), "stage_counts": dict(campaign_stages[key])}
             for key, counts in campaign_counts.items()

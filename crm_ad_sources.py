@@ -48,6 +48,7 @@ class AdSources:
     metrika_coverage: dict = field(default_factory=dict)
     failures: list = field(default_factory=list)
     landing_evidence: dict = field(default_factory=lambda: defaultdict(set))
+    account_evidence: dict = field(default_factory=lambda: defaultdict(set))
 
 
 def _values_from_url(url):
@@ -330,7 +331,9 @@ async def _visit_rows(scope, item, counter, keys, first, last, transport, *, by_
                 values = _values_from_url(landing)
                 key = values.get("roistat_visit") if by_roistat else client_id
                 if key in keys and dt.get("name"):
-                    yield key, dt["name"], ad_id if DIRECT_ID.fullmatch(ad_id) else "", values
+                    parsed = urlsplit(landing)
+                    page = (parsed.hostname, parsed.path or "/")
+                    yield key, dt["name"], ad_id if DIRECT_ID.fullmatch(ad_id) else "", values, page
         offset += len(rows)
         if offset > total:
             return
@@ -361,7 +364,7 @@ async def _visit_evidence(scope, item, candidates, earliest, latest, lookback, c
                 continue
             if cached is None:
                 batch = []
-                async for client, when, ad, query in _visit_rows(
+                async for client, when, ad, query, page in _visit_rows(
                     scope, item, counter, ids, first, last, transport, by_roistat=by_roistat,
                 ):
                     visit_time = _timestamp(when, zone)
@@ -382,11 +385,13 @@ async def _visit_evidence(scope, item, candidates, earliest, latest, lookback, c
                             if not by_roistat:
                                 methods.add("client_id")
                         if methods:
-                            batch.append((lead_id, target, methods))
+                            batch.append((lead_id, target, methods, page))
                 if checkpoint is not None:
-                    checkpoint.write(key, [[lead_id, target, sorted(methods)] for lead_id, target, methods in batch])
+                    checkpoint.write(key, [[lead_id, target, sorted(methods), page] for lead_id, target, methods, page in batch])
             else:
-                batch = [(lead_id, tuple(target), set(methods)) for lead_id, target, methods in cached]
+                fallback = scope.entry_pages[0] if len(scope.entry_pages) == 1 and not scope.entry_urls else None
+                batch = [(lead_id, tuple(target), set(methods), tuple(page[0]) if page and page[0] else fallback)
+                         for lead_id, target, methods, *page in cached]
             if progress_matches is None:
                 matches.extend(batch)
             else:
@@ -398,7 +403,8 @@ async def _visit_evidence(scope, item, candidates, earliest, latest, lookback, c
 
 async def collect_ad_sources(config, registry, leads, *, project, start, end, zone,
                              campaign_mode="active", campaign_ids=None, transport=None, budget=48,
-                             checkpoint=None, progress=None, delivery=None, delivery_partial=False, cache_only=False):
+                             checkpoint=None, progress=None, delivery=None, delivery_partial=False, cache_only=False,
+                             track_landings=False):
     if cache_only and (checkpoint is None or delivery is None):
         raise CRMError("Для офлайн-пересчёта нужны сохранённая открутка и контрольные точки.")
     sources = AdSources(selection_mode=campaign_mode)
@@ -556,21 +562,23 @@ async def collect_ad_sources(config, registry, leads, *, project, start, end, zo
             return
         async def route_visits():
             missing = [] if cache_only else None
-            route_matches = [] if cache_only else visits
-            for by_roistat, keys in ((False, candidates), (True, roistat_candidates)):
-                # Stream completed batches into the result even if a later request times out.
-                result = await _visit_evidence(
-                    scope, {**item, "metrika_timezone": route["timezone"]}, keys, start, end,
-                    config.get("visit_lookback_days", 7), zone, transport, by_roistat=by_roistat,
-                    checkpoint=checkpoint, progress_matches=route_matches, missing_batches=missing,
-                    progress=(lambda message: emit("metrika", name, message)) if progress else None,
-                )
-                route_matches.extend(result)
+            retain_pages = cache_only or track_landings
+            route_matches = [] if retain_pages else visits
+            try:
+                for by_roistat, keys in ((False, candidates), (True, roistat_candidates)):
+                    result = await _visit_evidence(
+                        scope, {**item, "metrika_timezone": route["timezone"]}, keys, start, end,
+                        config.get("visit_lookback_days", 7), zone, transport, by_roistat=by_roistat,
+                        checkpoint=checkpoint, progress_matches=route_matches, missing_batches=missing,
+                        progress=(lambda message: emit("metrika", name, message)) if progress else None,
+                    )
+                    route_matches.extend(result)
+            finally:
+                if retain_pages:
+                    visits.extend(route_matches)
+                    for lead_id, target, _, page in route_matches:
+                        sources.landing_evidence[lead_id, *target[:2]].add(page)
             if cache_only:
-                visits.extend(route_matches)
-                page = scope.entry_pages[0] if len(scope.entry_pages) == 1 and not scope.entry_urls else None
-                for lead_id, target, _ in route_matches:
-                    sources.landing_evidence[lead_id, *target[:2]].add(page)
                 if missing:
                     sources.failures.append({"source": "metrika", "scope": name, "error": "missing_cached_batches",
                                              "batches": len(missing)})
@@ -626,6 +634,6 @@ async def collect_ad_sources(config, registry, leads, *, project, start, end, zo
         for lead_id, row in current.items():
             for target in _utm_targets(row, catalog):
                 sources.evidence[lead_id][target].add("utm")
-    for lead_id, target, methods in visits:
+    for lead_id, target, methods, _ in visits:
         sources.evidence[lead_id][target].update(methods)
     return sources

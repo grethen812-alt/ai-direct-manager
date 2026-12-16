@@ -130,7 +130,7 @@ def _is_report_request(params):
 
 
 def _guard_http(
-    url, headers, *, operation, counter_id=None, metrika_query=None, direct_campaigns=None,
+    url, headers, *, operation, counter_id=None, metrika_query=None, direct_campaigns=None, client_currency=False,
 ):
     """Check the actual request immediately before HTTPX sends it."""
     expected_url = httpx.URL(url)
@@ -185,7 +185,9 @@ def _guard_http(
                 raise RequestDenied
         elif body.keys() != {"method", "params"} or body["method"] != "get":
             raise RequestDenied
-        elif expected_url.path.endswith("/clients") and params != {"FieldNames": ["ClientId"]}:
+        elif expected_url.path.endswith("/clients") and params != {
+            "FieldNames": ["ClientId", "Currency"] if client_currency else ["ClientId"],
+        }:
             raise RequestDenied
         elif direct_campaigns is not None:
             key = "Ids" if expected_url.path.endswith("/campaigns") else "CampaignIds"
@@ -209,10 +211,11 @@ def _tls_context():
 
 def _http_client(
     url, headers, *, operation, transport, counter_id=None, metrika_query=None, direct_campaigns=None,
+    client_currency=False,
 ):
     guard = _guard_http(
         url, headers, operation=operation, counter_id=counter_id,
-        metrika_query=metrika_query, direct_campaigns=direct_campaigns,
+        metrika_query=metrika_query, direct_campaigns=direct_campaigns, client_currency=client_currency,
     )
 
     async def check_response(response):
