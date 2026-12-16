@@ -69,7 +69,10 @@ _METHOD_OVERRIDE_HEADERS = {"x-http-method", "x-http-method-override", "x-method
 
 
 class UpstreamError(Exception):
-    pass
+    def __init__(self, *, status=None, code=None):
+        self.status = status
+        self.code = code
+        super().__init__()
 
 
 @dataclass(frozen=True)
@@ -222,7 +225,7 @@ def _http_client(
         # Reject upstream errors before reading their bodies.
         allowed = (200, 201, 202) if operation == "report" else (200, 204)
         if response.status_code not in allowed:
-            raise UpstreamError
+            raise UpstreamError(status=response.status_code)
 
     response_hooks = [] if operation == "get" else [check_response]
     return httpx.AsyncClient(
@@ -241,7 +244,9 @@ async def _direct_json(url, headers, params, client, *, max_wait=None):
     response.raise_for_status()
     data = response.json()
     if not isinstance(data, dict) or "error" in data or not isinstance(data.get("result"), dict):
-        raise UpstreamError
+        error = data.get("error") if isinstance(data, dict) else None
+        code = error.get("error_code") if isinstance(error, dict) else None
+        raise UpstreamError(status=response.status_code, code=code if type(code) is int else None)
     return data
 
 

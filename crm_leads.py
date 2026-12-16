@@ -486,13 +486,18 @@ def lead_report(config, manifest_data, leads, sources, review_key, *, project, d
             if ad is not None:
                 _increment(ad_counts[account, campaign, ad], category, stage, config)
     spend_by_campaign = sources.spend
-    campaign_evidence_available = sources.status["utm"] == "available" and sources.status["metrika"] in {
+    no_unresolved_paid_leads = not (stage_conflicts or invalid_lead_ids or campaign_residual or nonpaid_link_conflicts
+                                    or channel_counts["unknown"]["gross_leads"])
+    historical_evidence_complete = (
+        sources.selection_mode == "delivered" and sources.selection_status == "verified"
+        and sources.status["utm"] == "historical_ads_unverified" and sources.status["metrika"] == "available"
+        and bool(sources.selected) and no_unresolved_paid_leads
+        and sources.selected.keys() <= sources.metrika_coverage.keys()
+    )
+    campaign_evidence_available = historical_evidence_complete or sources.status["utm"] == "available" and sources.status["metrika"] in {
         "available", "not_configured",
     }
-    complete_attribution = not (
-        stage_conflicts or invalid_lead_ids or campaign_residual or nonpaid_link_conflicts or channel_counts["unknown"]["gross_leads"]
-        or not campaign_evidence_available
-    )
+    complete_attribution = no_unresolved_paid_leads and campaign_evidence_available
     evidence_uncertain = not campaign_evidence_available
     aggregated = []
     for account, campaign in sorted(sources.selected):
@@ -500,7 +505,8 @@ def lead_report(config, manifest_data, leads, sources, review_key, *, project, d
         route_coverage = sources.metrika_coverage.get((account, campaign))
         uncertain = evidence_uncertain
         if route_coverage is not None:
-            uncertain = sources.status["utm"] != "available" or route_coverage["status"] in {"partial", "unavailable"}
+            uncertain = ((sources.status["utm"] != "available" and not historical_evidence_complete)
+                         or route_coverage["status"] in {"partial", "unavailable"})
         metrics = _metrics(counts, partial=uncertain, gross_uncertain=uncertain)
         spend = spend_by_campaign.get((account, campaign))
         cost_status = _cost_status(metrics, spend, complete_attribution)

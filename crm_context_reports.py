@@ -193,7 +193,8 @@ def rows_for_product(project, period, delivered, audited, findings, registry, hi
                        and isinstance(row.get(field), str) and row[field].endswith(f'(на {observed_settings["observed_at"]})'))
         missing.extend(field for field in ("cost", "currency", "impressions", "clicks") if row.get(field) is None)
         missing.extend(name for name in ("ad_details", "search_queries", "network_placements") if not row.get(name))
-        missing_goals = [{field: goal[field] for field in ("counter_id", "goal_id", "scope", "date_from", "date_to", "status")}
+        missing_goals = [{field: goal.get(field) for field in ("counter_id", "goal_id", "scope", "date_from", "date_to",
+                                                            "status", "error", "http_status")}
                          for goal in goals[key] if goal["status"] != "available" or goal.get("period_partial")]
         if not goals[key]:
             missing.append("metrika_goal_coverage")
@@ -426,6 +427,18 @@ async def build(directory, period, source_directory, stage_directory, contractor
                    "confirmed_campaigns": {}, "confirmed_landings": {}})
         product = rows_for_product(project, period, delivered, audit, product_findings, compiled, history, effective, replay, extra)
         product["attribution_gaps"] = sources.failures
+        product["source_coverage"] = {
+            "crm_snapshot": manifest is not None, "delivery_rows": len(delivered), "landing_rows": len(product_findings),
+            "metrika_routes": sum(bool(item.get("metrika_routes") or item.get("metrika_scope"))
+                                  for item in compiled_config["campaigns"] if item["project"] == project
+                                  and (item["account"], item["campaign_id"]) in campaign_data),
+            "statuses": sources.status, "selected": len(sources.selected),
+            "matched_methods": replay["attribution"].get("confirmed_methods", {}),
+            "lead_link_statuses": replay["attribution"].get("statuses", {}),
+            "unattributed_advertising_leads": replay["attribution"].get("advertising_without_campaign"),
+            "overlapping_counters": sum(len({check["counter_id"] for check in row["evidence"]
+                                             if (check.get("visit_count") or 0) > 0}) > 1 for row in product_findings),
+        }
         product["enrichment_gaps"] = extra["failures"] if extra else []
         product["enrichment_gaps"].extend(verify_crm_totals(product))
         if reviewed is None and repair:

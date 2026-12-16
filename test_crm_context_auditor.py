@@ -11,6 +11,7 @@ import httpx
 
 from crm_audit_periods import Period
 from crm_context_auditor import crm_snapshot, intervals, report_folder, run_audit
+from crm_context_quality import audit_quality
 from crm_context_reports import verify_crm_totals
 from crm_control_resume import Checkpoint
 from crm_metrika_discover import _save_json
@@ -19,6 +20,17 @@ from test_crm_sheets import settings
 
 
 class ContextAuditorTest(unittest.IsolatedAsyncioTestCase):
+    def test_quality_gate_does_not_count_lower_bound_or_zero_as_missing_equivalently(self):
+        result = audit_quality({"products": {"demo": {
+            "campaigns": [{"clicks": 0, "lower_bounds": {"gross_leads": 7}}], "contractors": [], "landings": [],
+            "source_coverage": {"crm_snapshot": True, "statuses": {"utm": "historical_ads_unverified"}},
+        }}})
+        self.assertEqual(result["status"], "blocked")
+        columns = result["products"]["demo"]["field_coverage"]["campaigns"]
+        self.assertEqual(columns["clicks"]["filled"], 1)
+        self.assertEqual(columns["gross_leads"]["confirmed_lower_bound"], 1)
+        self.assertEqual(columns["gross_leads"]["missing"], {"historical_utm_unverified": 1})
+
     def test_inconsistent_calculation_keeps_available_traffic(self):
         row = {"gross_leads": 5, "trash_leads": 2, "quality_leads": 4, "clicks": 17}
         total = dict(row)
@@ -77,5 +89,7 @@ class ContextAuditorTest(unittest.IsolatedAsyncioTestCase):
             prepare.assert_not_awaited()
             self.assertTrue(build.await_args.kwargs["repair"])
             self.assertTrue(build.await_args.kwargs["allow_partial_crm"])
-            self.assertEqual(result["intervals"][0]["status"], "partial")
-            self.assertEqual(write.call_args.args[1]["limitations"][0]["action"], "Опубликуйте новый срез")
+            self.assertEqual(result["intervals"][0]["status"], "blocked")
+            self.assertEqual(result["intervals"][0]["limitations"][0]["action"], "Опубликуйте новый срез")
+            self.assertTrue((directory / "context-acceptance.json").exists())
+            write.assert_not_called()

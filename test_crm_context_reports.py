@@ -68,6 +68,8 @@ class ContextReportsTest(unittest.IsolatedAsyncioTestCase):
         row[1] = "2026-09-10"
         original = tuple(row)
         leads = {"a": {("demo", date(2026, 9, 10), "advertising", original)}}
+        unresolved = ("b", *original[1:7], "", *original[8:])
+        leads["b"] = {("demo", date(2026, 9, 10), "advertising", unresolved)}
         saved = {"product": "demo", "account": "demo-cab", "campaign_id": 101,
                  "cost": "25", "impressions": 12, "clicks": 0}
         delivery = {("demo-cab", "101"): saved}
@@ -82,6 +84,10 @@ class ContextReportsTest(unittest.IsolatedAsyncioTestCase):
                                                   checkpoint=cache, cache_only=True)
                 self.assertEqual(before.landing_evidence["a", "demo-cab", "101"], {("example.test", "/landing")})
                 data = ({"dictionary_version": "fixture-v1"}, (period.start, period.end), zone, period.end, 1)
+                complete = lead_report(config, data, {"a": leads["a"]}, before, "0" * 64, project="demo",
+                                       **period.as_dict(), confirmed_breakdowns=True)
+                self.assertEqual(complete["attribution"]["campaigns"][0]["gross_leads"], 1)
+                self.assertEqual(complete["attribution"]["campaigns"][0]["gross_cpl"], "25.00")
                 replay = lead_report(config, data, leads, before, "0" * 64, project="demo",
                                      **period.as_dict(), confirmed_breakdowns=True)
                 cache._file(visit_key).unlink()

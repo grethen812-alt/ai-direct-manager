@@ -132,12 +132,14 @@ async def collect_goal_report(path, config, registry, project, start, end, selec
                                 values[index] = count
                         if checkpoint is not None:
                             checkpoint.write(key, values)
-                except (httpx.HTTPError, UpstreamError, ValueError, OverflowError, TypeError, KeyError, asyncio.TimeoutError):
+                except (httpx.HTTPError, UpstreamError, ValueError, OverflowError, TypeError, KeyError, asyncio.TimeoutError) as exc:
                     for entry in entries:
                         if identity(entry) in prior:
                             entry.update(status="available", reaches=prior[identity(entry)])
                         else:
-                            entry["status"] = "unavailable"
+                            entry.update(status="unavailable", error=type(exc).__name__)
+                            if type(getattr(exc, "status", None)) is int:
+                                entry["http_status"] = exc.status
                 else:
                     for entry, value in zip(entries, values):
                         entry.update(status="available", reaches=value)

@@ -17,6 +17,7 @@ import httpx
 
 from crm_audit_periods import Period, month_period, rolling_period, snapshot_coverage
 from crm_context_reports import TITLES, build, write_context_html, write_reports
+from crm_context_quality import DiagnosticTransport, audit_quality, probe_sources
 from crm_control_month import run_month
 from crm_control_resume import Checkpoint, private_dir, progress
 from crm_leads import CRMError, _day
@@ -135,7 +136,7 @@ def report_limitations(data):
 
 
 async def run_audit(period, environment, *, contractors, stage_directory, source_version=None, stage_version=None,
-                    roistat_evidence=None, timezone="Europe/Moscow", transport=None, today=None):
+                    roistat_evidence=None, timezone="Europe/Moscow", transport=None, today=None, diagnose=False):
     """Run the same pipeline for CLI and a future platform job worker."""
     profile_path = Path(environment[REGISTRY_ENV])
     profile = profile_path.parent
@@ -143,8 +144,8 @@ async def run_audit(period, environment, *, contractors, stage_directory, source
     root = profile.parents[1]
     direct_profile = environment[PROFILE_ENV]
     raw = _state_json(profile_path)
-    settings = Settings.from_env(environment)
-    settings = replace(settings, config={**settings.config, "roistat_projects": {}}, roistat_tokens={},
+    configured = Settings.from_env(environment)
+    settings = replace(configured, config={**configured.config, "roistat_projects": {}}, roistat_tokens={},
                        stage_dictionary_dir=stage_directory)
     if settings.source_dictionary_dir is None:
         raise CRMError("В рабочем профиле не указан каталог справочника источников CRM.")
@@ -184,9 +185,19 @@ async def run_audit(period, environment, *, contractors, stage_directory, source
                     _, covered, zone, exported, _ = snapshot[0]
                     local_export = exported.astimezone(zone).date() if isinstance(exported, datetime) else exported
                     data["crm_freshness"] = snapshot_coverage(window, *covered, local_export, today)
-                write_reports(directory, data)
+                quality = audit_quality(data)
+                if diagnose:
+                    quality["probes"] = await probe_sources(directory, configured, data["products"], window, environment,
+                                                            ZoneInfo(timezone), transport)
+                    if isinstance(transport, DiagnosticTransport):
+                        quality["http_attempts"] = transport.summary()
+                quality.update(period=window.as_dict(), limitations=data["limitations"],
+                               crm_freshness=data.get("crm_freshness"), failed_batches=data["failed_batches"])
+                _save_json(directory / "context-acceptance.json", quality)
+                if not diagnose and quality["status"] != "blocked":
+                    write_reports(directory, data)
                 results.append({"period": window.as_dict(), "directory": str(directory),
-                                "status": "partial" if data["limitations"] else "complete",
+                                "status": quality["status"], "diagnostic": str(directory / "context-acceptance.json"),
                                 "limitations": data["limitations"], "crm_freshness": data.get("crm_freshness")})
         except (CRMError, OSError, KeyError, ValueError, TimeoutError) as exc:
             detail = str(exc) if isinstance(exc, CRMError) else type(exc).__name__
@@ -194,7 +205,7 @@ async def run_audit(period, environment, *, contractors, stage_directory, source
                             "limitations": [issue(detail, "Этот интервал не включён в отчёт.",
                                                   "Проверьте указанный входной источник или область доступа.")]})
     output = report_folder(profile, period)
-    if len(results) > 1:
+    if len(results) > 1 and not diagnose:
         with report_lock(output):
             _save_json(output / "context-data-gaps.json", {"period": period.as_dict(), "intervals": results})
             for kind, title in TITLES.items():
@@ -202,11 +213,12 @@ async def run_audit(period, environment, *, contractors, stage_directory, source
                 for item in results:
                     date_range = item["period"]
                     label = f'{date_range["date_from"]} — {date_range["date_to"]}'
-                    if item["status"] != "unavailable":
+                    if item["status"] in {"complete", "partial"}:
                         relative = Path(item["directory"]).name
                         sections.append(f'<li><a href="../{relative}/context-{kind}.html">{label}</a></li>')
                     else:
-                        sections.append(f'<li>{label} · {escape(item["limitations"][0]["reason"])}</li>')
+                        reason = next((limit["reason"] for limit in item["limitations"]), "Основные показатели отсутствуют.")
+                        sections.append(f'<li>{label} · {escape(reason)}</li>')
                 write_context_html(output / f"context-{kind}.html",
                     '<!doctype html><html lang="ru"><meta charset="utf-8"><h1>'
                     + title + '</h1><p>Данные по непересекающимся интервалам. Общий итог не рассчитан.</p><ul>'
@@ -228,6 +240,7 @@ def main():
     parser.add_argument("--stage-version")
     parser.add_argument("--source-version")
     parser.add_argument("--roistat-evidence", type=Path)
+    parser.add_argument("--diagnose", action="store_true", help="Check real read-only inputs and write diagnostics without HTML")
     args = parser.parse_args()
     os.umask(0o077)
     try:
@@ -240,15 +253,23 @@ def main():
             period = rolling_period(args.last_days, now)
         else:
             period = Period(_day(args.date_from), _day(args.date_to))
-        result = asyncio.run(run_audit(period, dict(os.environ), contractors=args.contractors,
+        async def execute():
+            transport = DiagnosticTransport() if args.diagnose else None
+            try:
+                return await run_audit(period, dict(os.environ), contractors=args.contractors,
                                        stage_directory=args.stage_directory, source_version=args.source_version,
                                        stage_version=args.stage_version, roistat_evidence=args.roistat_evidence,
-                                       timezone=args.timezone, today=now))
+                                       timezone=args.timezone, today=now, diagnose=args.diagnose, transport=transport)
+            finally:
+                if transport is not None:
+                    await transport.inner.aclose()
+
+        result = asyncio.run(execute())
     except (CRMError, OSError, KeyError, ValueError) as exc:
         parser.exit(1, f"Отчёт остановлен: {exc if isinstance(exc, CRMError) else type(exc).__name__}.\n")
     print(json.dumps(result, ensure_ascii=False, indent=2))
-    if all(item["status"] == "unavailable" for item in result["intervals"]):
-        parser.exit(1)
+    if any(item["status"] != "complete" for item in result["intervals"]):
+        parser.exit(2)
 
 
 if __name__ == "__main__":

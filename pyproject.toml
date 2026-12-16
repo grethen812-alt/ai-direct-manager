@@ -19,7 +19,7 @@ yandex-ads-mcp-phase1-demo = "phase1_demo:main_sync"
 yandex-ads-mcp-crm = "crm_sheets:main_sync"
 
 [tool.setuptools]
-py-modules = ["crm_ad_sources", "crm_auditor_stage", "crm_auditor_routes", "crm_control_resume", "crm_control_month", "crm_month_report", "crm_month_inventory", "crm_stage_rules", "crm_stage_recount", "crm_contractor_history", "crm_context_reports", "crm_context_auditor", "crm_context_enrichment", "crm_context_roistat", "crm_audit_periods", "crm_google_authorize", "crm_initialize", "crm_preflight", "crm_leads", "crm_metrika_discover", "crm_metrika_goals", "crm_metrika_goal_reports", "crm_metrika_verify", "crm_metrika_review", "crm_metrika_route_evidence", "crm_network", "crm_sheets", "server", "phase1_readonly", "phase1_routing", "phase1_reports", "phase1_metrika", "phase1_demo", "tools_direct_extra", "tools_metrika", "tools_audience"]
+py-modules = ["crm_ad_sources", "crm_auditor_stage", "crm_auditor_routes", "crm_control_resume", "crm_control_month", "crm_month_report", "crm_month_inventory", "crm_stage_rules", "crm_stage_recount", "crm_contractor_history", "crm_context_reports", "crm_context_auditor", "crm_context_enrichment", "crm_context_roistat", "crm_context_quality", "crm_audit_periods", "crm_google_authorize", "crm_initialize", "crm_preflight", "crm_leads", "crm_metrika_discover", "crm_metrika_goals", "crm_metrika_goal_reports", "crm_metrika_verify", "crm_metrika_review", "crm_metrika_route_evidence", "crm_network", "crm_sheets", "server", "phase1_readonly", "phase1_routing", "phase1_reports", "phase1_metrika", "phase1_demo", "tools_direct_extra", "tools_metrika", "tools_audience"]
 
 [build-system]
 requires = ["setuptools==84.2.1"]

@@ -5,6 +5,7 @@ import csv
 import io
 import json
 import re
+from collections import defaultdict
 from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -64,14 +65,16 @@ def settings_values(row):
             "budget": budget, "observed_at": datetime.now(timezone.utc).date().isoformat()}
 
 
-async def direct_settings(scope, ids, transport):
+async def direct_settings(scope, ids, transport, *, details=False):
     headers = _direct_headers(scope)
     await retry_read(_require_direct_cabinet, scope, headers, transport, max_wait=MAX_RETRY_SECONDS, attempt_timeout=15)
     url = f"{_DIRECT}/v501/campaigns"
     async with _http_client(url, headers, operation="get", transport=transport, direct_campaigns=ids) as client:
+        fields = ["Id", "Name", "State", "Type"]
+        if details:
+            fields.append("DailyBudget")
         data = await retry_read(_direct_json, url, headers, {
-            "FieldNames": ["Id", "Name", "State", "Type", "DailyBudget"],
-            "SelectionCriteria": {"Ids": ids}, **_STRATEGY_FIELDS,
+            "FieldNames": fields, "SelectionCriteria": {"Ids": ids}, **(_STRATEGY_FIELDS if details else {}),
         }, client, max_wait=MAX_RETRY_SECONDS, attempt_timeout=18)
     _check_direct_result(data, "campaigns", ids)
     result = data["result"]
@@ -96,9 +99,8 @@ async def placements(scope, ids, period, transport):
 
 
 async def landing_metrics(scope, counter, ids, period, goal, transport):
-    metrics = ["ym:s:visits", "ym:s:bounceRate", "ym:s:avgVisitDurationSeconds"]
-    if goal is not None:
-        metrics.append(f"ym:s:goal{goal}visits")
+    metrics = (["ym:s:visits", "ym:s:bounceRate", "ym:s:avgVisitDurationSeconds"] if goal is None
+               else ["ym:s:visits", f"ym:s:goal{goal}visits"])
     args = report_arguments({
         "date1": period.start.isoformat(), "date2": period.end.isoformat(), "metrics": metrics,
         "accuracy": "full", "limit": 1, "campaign_ids": ids, "counter_id": counter.id,
@@ -112,14 +114,26 @@ async def landing_metrics(scope, counter, ids, period, goal, transport):
         raise ValueError
     values = response["data"][0]["metrics"]
     if (len(values) != len(metrics) or any(type(v) not in (int, float) or not 0 <= v < float("inf") for v in values)
-            or values[0] != int(values[0]) or values[1] > 100 or
-            (goal is not None and (values[3] != int(values[3]) or values[3] > values[0]))):
+            or values[0] != int(values[0]) or (goal is None and values[1] > 100) or
+            (goal is not None and (values[1] != int(values[1]) or values[1] > values[0]))):
         raise ValueError
     visits = int(values[0])
-    return {"visits": visits, "bounce": values[1] / 100 if visits else None,
-            "duration": values[2] if visits else None,
-            "conversion": values[3] / visits if goal is not None and visits else None,
-            "direct_goal_id": goal}
+    if goal is None:
+        return {"visits": visits, "bounce": values[1] / 100 if visits else None, "duration": values[2] if visits else None}
+    return {"conversion_visits": visits, "conversion": values[1] / visits if visits else None, "direct_goal_id": goal}
+
+
+def failure_details(exc):
+    result = {"reason": type(exc).__name__}
+    status = getattr(exc, "status", None)
+    if status is None and isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code
+    code = getattr(exc, "code", None)
+    if type(status) is int:
+        result["http_status"] = status
+    if type(code) is int:
+        result["api_code"] = code
+    return result
 
 
 class PageText(HTMLParser):
@@ -175,7 +189,7 @@ async def enrich_product(config, registry, project, period, delivery, findings, 
     failures = []
     limiter = asyncio.Semaphore(3)
     dates = (period.start.isoformat(), period.end.isoformat())
-    currency, settings, placement, pages, content = {}, {}, {}, {}, {}
+    currency, settings, placement, pages, content = {}, {}, {}, defaultdict(dict), {}
 
     async def read(key, operation, apply):
         try:
@@ -187,7 +201,11 @@ async def enrich_product(config, registry, project, period, delivery, findings, 
                     checkpoint.write(key, result)
                 apply(result)
         except Exception as exc:
-            failures.append({"source": key[0], "scope": list(key[1:]), "reason": type(exc).__name__})
+            failures.append({"source": key[0], "scope": list(key[1:]), **failure_details(exc)})
+
+    def merge_settings(result):
+        for campaign, fields in result.items():
+            settings.setdefault(campaign, {}).update({key: value for key, value in fields.items() if value is not None})
 
     for item in rows:
         account = item["account"]
@@ -214,15 +232,18 @@ async def enrich_product(config, registry, project, period, delivery, findings, 
         all_ids = sorted(int(item["campaign_id"]) for item in items)
         for offset in range(0, len(all_ids), 50):
             ids = all_ids[offset:offset + 50]
+            jobs.append(read(("direct_settings_current_core", account, scope.client_id, *ids),
+                             lambda scope=scope, ids=ids: direct_settings(scope, ids, transport), merge_settings))
             jobs.append(read(("direct_settings_current", account, scope.client_id, *ids),
-                             lambda scope=scope, ids=ids: direct_settings(scope, ids, transport), settings.update))
+                             lambda scope=scope, ids=ids: direct_settings(scope, ids, transport, details=True), merge_settings))
             jobs.append(read(("direct_placements", account, *dates, *ids),
                              lambda scope=scope, ids=ids: placements(scope, ids, period, transport), placement.update))
 
     observed = {}
     for row in findings:
         pair = row["domain"], row["path"]
-        observed.setdefault(pair, set()).add((str(row["campaign_id"]), tuple(check["counter_id"] for check in row["evidence"])))
+        observed.setdefault(pair, set()).update((str(row["campaign_id"]), check["counter_id"]) for check in row["evidence"]
+                                               if check.get("visit_reason") == "available" and (check.get("visit_count") or 0) > 0)
     for page, counters in by_page.items():
         jobs.append(read(("landing_content_current", *page),
                          lambda page=page: retry_read(page_text, *page, transport, attempt_timeout=15),
@@ -233,8 +254,8 @@ async def enrich_product(config, registry, project, period, delivery, findings, 
         _, campaigns = next(iter(counters.items()))
         ids = sorted(campaigns)
         scope, counter, _ = campaigns[ids[0]]
-        for campaign, check_counters in observed.get(page, ()):
-            if campaign not in {str(value) for value in ids} or set(check_counters) != {counter.id}:
+        for campaign, observed_counter in observed.get(page, ()):
+            if campaign not in {str(value) for value in ids} or observed_counter != counter.id:
                 break
         else:
             goal_rows = [[row for row in goals if row["group"] == "direct_conversions"
@@ -244,11 +265,22 @@ async def enrich_product(config, registry, project, period, delivery, findings, 
                         and not rows[0].get("period_partial") else None for rows in goal_rows]
             goal = eligible[0] if all(value == eligible[0] for value in eligible) else None
             union = replace(scope, campaign_ids=tuple(ids), entry_urls=(), entry_pages=(page,))
-            jobs.append(read(("landing_metrics", *page, counter.id, *dates, goal, *ids),
-                             lambda union=union, counter=counter, ids=ids, goal=goal: landing_metrics(union, counter, ids, period, goal, transport),
-                             lambda value, page=page: pages.update({page: value})))
+            jobs.append(read(("landing_metrics_base", *page, counter.id, *dates, *ids),
+                             lambda union=union, counter=counter, ids=ids: landing_metrics(union, counter, ids, period, None, transport),
+                             lambda value, page=page: pages[page].update(value)))
+            if goal is not None:
+                jobs.append(read(("landing_metrics_conversion", *page, counter.id, *dates, goal, *ids),
+                                 lambda union=union, counter=counter, ids=ids, goal=goal: landing_metrics(union, counter, ids, period, goal, transport),
+                                 lambda value, page=page: pages[page].update(value)))
+            else:
+                failures.append({"source": "landing_metrics_conversion", "scope": list(page),
+                                 "reason": "no_single_confirmed_goal_for_full_coverage"})
             continue
         failures.append({"source": "landing_metrics", "scope": list(page), "reason": "unverified_campaign_or_counter"})
     await asyncio.gather(*jobs)
+    for page, measures in pages.items():
+        if "conversion_visits" in measures and measures["conversion_visits"] != measures.get("visits"):
+            measures.pop("conversion", None)
+            failures.append({"source": "landing_metrics_conversion", "scope": list(page), "reason": "denominators_differ"})
     return {"currency": currency, "settings": settings, "placement": placement, "pages": pages, "content": content,
             "failures": failures}

@@ -34,11 +34,14 @@ class ContextEnrichmentTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_landing_metrics_use_verified_counter_and_unique_goal_visits(self):
         scope = settings().registry.scopes["demo-cab"]
-        report = {"sampled": False, "pagination": {"next_offset": None}, "data": [{"metrics": [20, 25, 30, 3]}]}
+        report = {"sampled": False, "pagination": {"next_offset": None}, "data": [{"metrics": [20, 25, 30]}]}
         approved = replace(scope.counters[202], goals=frozenset({60}))
-        with patch("crm_context_enrichment._metrika_report", new=AsyncMock(return_value=json.dumps(report))) as upstream:
+        goal = {**report, "data": [{"metrics": [20, 3]}]}
+        with patch("crm_context_enrichment._metrika_report", new=AsyncMock(side_effect=[json.dumps(report), json.dumps(goal)])) as upstream:
+            base = await landing_metrics(scope, approved, [101], month_period(2026, 9), None, None)
             result = await landing_metrics(scope, approved, [101], month_period(2026, 9), 60, None)
-        self.assertEqual(result["bounce"], 0.25)
+        self.assertEqual(base["bounce"], 0.25)
+        self.assertEqual(base["visits"], result["conversion_visits"])
         self.assertEqual(result["conversion"], 0.15)
         arguments = upstream.await_args.args[3]
         self.assertIn("ym:s:goal60visits", arguments["metrics"])

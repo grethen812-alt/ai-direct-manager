@@ -60,7 +60,8 @@ class ReportCheckpoint(Checkpoint):
         self.recent = recent
 
     def read(self, key):
-        mutable_metadata = key[0] in {"direct_settings_current", "landing_content_current", "direct_currency"}
+        mutable_metadata = key[0] in {"direct_settings_current", "direct_settings_current_core", "landing_content_current",
+                                     "direct_currency"}
         if mutable_metadata and not self.is_fresh(key, 24 * 3600):
             return None
         if self.recent and not mutable_metadata and not self.is_fresh(key, 3600):
