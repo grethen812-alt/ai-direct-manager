@@ -20,7 +20,7 @@ from crm_ad_sources import _scope_campaigns
 from crm_audit_periods import month_period
 from crm_auditor_routes import _PROFILE, _TOKEN_REF, compile_routes
 from crm_auditor_stage import candidate_plan, counter_policy
-from crm_control_resume import Checkpoint, _digest, error_types, private_dir, progress
+from crm_control_resume import Checkpoint, ReportCheckpoint, _digest, error_types, private_dir, progress
 from crm_leads import CRMError
 from crm_metrika_discover import _save_json, _state_json, discovery_for_scope, landing_page
 from crm_metrika_goals import DEFAULT_FILE, stage_approvals
@@ -142,8 +142,9 @@ def historical_candidates(delivered, discovered, allowed, policy, zone, prior_ac
     return planned, access, snapshot
 
 
-async def run_month(settings, raw, direct_profile, period, root, directory, environment, *, transport=None):
-    cfg, revision, _ = settings.source_configuration()
+async def run_month(settings, raw, direct_profile, period, root, directory, environment, *, transport=None,
+                    prepare_only=False, recent=None, source_version=None, report_zone="Europe/Moscow"):
+    cfg, revision, _ = settings.source_configuration(source_version)
     policy = _state_json(root / "auditor-next/metrika-policy.json")
     counter_policy(policy)
     prior_access = _state_json(root / "auditor-next/routes-evidence.json")["access"]
@@ -151,10 +152,25 @@ async def run_month(settings, raw, direct_profile, period, root, directory, envi
     previous_goals = _state_json(source_path) if source_path and source_path.exists() else {}
     snapshot_cache = Checkpoint(directory, ["crm", cfg, revision])
     namespace = _digest([2, raw, direct_profile, period.as_dict(), cfg, revision, policy, prior_access, previous_goals])
-    cache = Checkpoint(directory, [namespace, "month"])
+    cache = (Checkpoint(directory, [namespace, "month"]) if recent is None else
+             ReportCheckpoint(directory, [namespace, "month"], recent=recent))
     print(f"[Контроль] {period.start.isoformat()} — {period.end.isoformat()}", flush=True)
 
-    groups = {project: _scope_campaigns(cfg, settings.registry, project, period.start, period.end)
+    unavailable_scopes = set()
+    scoped_config = cfg
+    if prepare_only:
+        eligible = []
+        for campaign in cfg["campaigns"]:
+            name = campaign.get("direct_scope", campaign["account"])
+            scope = settings.registry.scopes.get(name)
+            if scope is None or not scope.valid_from <= period.start <= period.end <= scope.valid_to:
+                unavailable_scopes.add(name)
+            else:
+                eligible.append(campaign)
+        if not eligible:
+            raise CRMError("В профиле нет кабинетов с разрешённым доступом за этот интервал.")
+        scoped_config = {**cfg, "campaigns": eligible}
+    groups = {project: _scope_campaigns(scoped_config, settings.registry, project, period.start, period.end)
               for project in sorted(set(cfg["projects"].values()))}
     allowed, jobs = {}, {}
     for project, scopes in groups.items():
@@ -176,13 +192,15 @@ async def run_month(settings, raw, direct_profile, period, root, directory, envi
                              for (p, a, c), metrics in sorted(delivered.items())],
                "failed_batches": len(direct_errors)})
 
-    snapshot = await asyncio.wait_for(read_crm_snapshot(
-        settings, cfg, period.start, period.end, transport, checkpoint=snapshot_cache, progress=progress,
-    ), timeout=240)
-    manifest, leads = snapshot
-    zone = manifest[2].key
-    snapshot = manifest, {lead: variants for lead, variants in leads.items()
-                          if any(period.start <= row[1] <= period.end for row in variants)}
+    if prepare_only:
+        zone = report_zone
+    else:
+        manifest, leads = await asyncio.wait_for(read_crm_snapshot(
+            settings, cfg, period.start, period.end, transport, checkpoint=snapshot_cache, progress=progress,
+        ), timeout=240)
+        zone = manifest[2].key
+        snapshot = manifest, {lead: variants for lead, variants in leads.items()
+                              if any(period.start <= row[1] <= period.end for row in variants)}
 
     jobs = {}
     for project, scopes in groups.items():
@@ -221,20 +239,30 @@ async def run_month(settings, raw, direct_profile, period, root, directory, envi
     direct_scopes = sorted({name for scopes in groups.values() for name in scopes})
     base = {**raw, "profiles": {"auditor-direct-next": direct_scopes}}
     registry_data, config, outcomes = compile_routes(
-        base, settings.config, rows, evidence, period.start, period.end, approvals,
+        base, {**settings.config, "campaigns": scoped_config["campaigns"]} if prepare_only else settings.config,
+        rows, evidence, period.start, period.end, approvals,
     )
     registry_path, goals_path = directory / "registry.json", directory / "metrika-goal-dictionary.json"
     _save_json(registry_path, registry_data)
     _save_json(goals_path, goals)
     _save_json(directory / "crm-config.json", config)
-    registry = Registry.from_env({**environment, REGISTRY_ENV: str(registry_path), PROFILE_ENV: _PROFILE})
-    configured = replace(settings, registry=registry, config=config, metrika_goal_dictionary=goals_path)
-    _, stage_revision = configured.stage_configuration(config)
     summary = {"period": period.as_dict(), "timezone": zone, "delivered_campaigns": len(delivered),
                "failed_batches": {"direct": len(direct_errors), "discovery": len(discovery_errors),
                                   "metrika_visits": len(visit_errors)},
                "metrika_coverage": dict(Counter(item["status"] for item in outcomes.values())), "cases": {}}
     _save_json(directory / "summary.json", summary)
+    if prepare_only:
+        summary["unavailable_scopes"] = sorted(unavailable_scopes)
+        summary["preparation_failures"] = [
+            {"source": source, "scope": key, "errors": errors}
+            for source, failures in (("direct", direct_errors), ("discovery", discovery_errors), ("metrika_visits", visit_errors))
+            for key, errors in failures.items()
+        ]
+        _save_json(directory / "summary.json", summary)
+        return summary
+    registry = Registry.from_env({**environment, REGISTRY_ENV: str(registry_path), PROFILE_ENV: _PROFILE})
+    configured = replace(settings, registry=registry, config=config, metrika_goal_dictionary=goals_path)
+    _, stage_revision = configured.stage_configuration(config)
     for project in groups:
         data = {(a, str(c)): metrics for (p, a, c), metrics in delivered.items() if p == project}
         partial = any(key[0] == project for key in direct_errors)

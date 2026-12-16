@@ -12,13 +12,14 @@ from collections import Counter, defaultdict
 from html import escape
 from pathlib import Path
 from urllib.parse import quote
+from zoneinfo import ZoneInfo
 
 from crm_ad_sources import collect_ad_sources
 from crm_audit_periods import month_period
 from crm_contractor_history import parse_history
 from crm_context_enrichment import enrich_product
 from crm_context_roistat import apply_reviewed_links
-from crm_control_resume import Checkpoint, _digest, private_dir
+from crm_control_resume import Checkpoint, ReportCheckpoint, _digest, private_dir
 from crm_leads import CRMError, lead_report, validate_config
 from crm_metrika_discover import _save_json, _state_json
 from crm_metrika_goal_reports import collect_goal_report
@@ -119,6 +120,28 @@ def aggregate(rows):
                   cost_status="computed" if rows and all(row.get("cost_status") == "computed" for row in rows) else None,
                   quality_leads_provisional=any(row.get("quality_leads_provisional") for row in rows))
     return metric_row({}, values)
+
+
+def verify_crm_totals(result):
+    failures = []
+    for kind in ("campaigns", "contractors", "landings"):
+        for index, row in enumerate(result[kind], start=1):
+            gross, trash, quality, qualified = (numeric(row.get(field)) for field in
+                                                 ("gross_leads", "trash_leads", "quality_leads", "qualified_leads"))
+            if gross is None:
+                continue
+            if (any(value is not None and not 0 <= value <= gross for value in (trash, quality, qualified))
+                    or (trash is not None and quality is not None and quality != gross - trash)
+                    or (quality is not None and qualified is not None and qualified > quality)):
+                for field, _ in CRM_COLUMNS:
+                    row[field] = None
+                row["lower_bounds"] = {}
+                failures.append({"source": "calculation_check", "scope": [kind, index], "reason": "crm_totals_inconsistent"})
+    if failures:
+        for subtotal in [result["campaign_total"], *(row for row in result["contractors"] if not row.get("login"))]:
+            if subtotal is not None:
+                subtotal.update({field: None for field, _ in CRM_COLUMNS}, lower_bounds={})
+    return failures
 
 
 def rows_for_product(project, period, delivered, audited, findings, registry, history, config, replay, extra=None):
@@ -315,7 +338,8 @@ class RequiredCRMCheckpoint(Checkpoint):
 
 
 async def build(directory, period, source_directory, stage_directory, contractors, *, source_version, stage_version,
-                original_profile, repair=False, roistat_evidence=None):
+                original_profile, repair=False, roistat_evidence=None, recent=None, snapshot=None,
+                allow_partial_crm=False, transport=None, environment=None):
     check_inputs(directory, source_directory, stage_directory, contractors, source_version, stage_version)
     private_dir(directory)
     private_dir(directory.parent)
@@ -325,22 +349,25 @@ async def build(directory, period, source_directory, stage_directory, contractor
     settings = Settings({**original, "roistat_projects": {}}, "", "", "", "",
                         source_dictionary_dir=source_directory, stage_dictionary_dir=stage_directory)
     config, revision, _ = settings.source_configuration(source_version)
-    manifest, leads = await read_crm_snapshot(
-        settings, config, period.start, period.end,
-        checkpoint=RequiredCRMCheckpoint(directory, ["crm", config, revision]), cache_only=True,
-    )
+    if snapshot is None and not allow_partial_crm:
+        snapshot = await read_crm_snapshot(
+            settings, config, period.start, period.end,
+            checkpoint=RequiredCRMCheckpoint(directory, ["crm", config, revision]), cache_only=True,
+        )
+    manifest, leads = snapshot if snapshot is not None else (None, {})
     leads = {key: values for key, values in leads.items() if any(period.start <= row[1] <= period.end for row in values)}
     original_registry = _state_json(source_root / "registry.json")
     policy = _state_json(prior_root / "metrika-policy.json")
     prior_access = _state_json(prior_root / "routes-evidence.json")["access"]
     goal_path = source_root / "metrika-goal-dictionary.json"
     previous_goals = _state_json(goal_path) if goal_path.exists() else {}
-    cache = Checkpoint(directory, [_digest([2, original_registry, original_profile, period.as_dict(), config,
-                                           revision, policy, prior_access, previous_goals]), "month"])
+    namespace = [_digest([2, original_registry, original_profile, period.as_dict(), config,
+                          revision, policy, prior_access, previous_goals]), "month"]
+    cache = (Checkpoint(directory, namespace) if recent is None else ReportCheckpoint(directory, namespace, recent=recent))
     compiled = _state_json(directory / "registry.json")
     if repair:
         try:
-            registry = Registry(_load_scopes(compiled, "auditor-routes", os.environ))
+            registry = Registry(_load_scopes(compiled, "auditor-routes", os.environ if environment is None else environment))
         except KeyError as exc:
             missing = str(exc.args[0])
             if re.fullmatch(r"YD_[A-Z0-9_]+", missing):
@@ -356,7 +383,9 @@ async def build(directory, period, source_directory, stage_directory, contractor
     history = parse_history(_state_json(contractors))
     reviewed = _state_json(roistat_evidence) if roistat_evidence else None
     result = {"period": period.as_dict(), "stage_dictionary": stage_revision, "source_dictionary": revision,
-              "failed_batches": summary.get("failed_batches", {}), "products": {}}
+              "failed_batches": summary.get("failed_batches", {}), "unavailable_scopes": summary.get("unavailable_scopes", []),
+              "preparation_failures": summary.get("preparation_failures", []),
+              "products": {}}
     for project in sorted(set(config["projects"].values())):
         delivered = [row for row in deliveries if row["product"] == project]
         campaign_data = {(row["account"], str(row["campaign_id"])): row for row in delivered}
@@ -367,7 +396,8 @@ async def build(directory, period, source_directory, stage_directory, contractor
         if audit and audit["project"] != project:
             raise CRMError("Сохранённый отчёт относится к другому продукту.")
         sources = await collect_ad_sources(
-            compiled_config, registry, leads, project=project, start=period.start, end=period.end, zone=manifest[2],
+            compiled_config, registry, leads, project=project, start=period.start, end=period.end,
+            zone=manifest[2] if manifest is not None else ZoneInfo(summary["timezone"]), transport=transport,
             campaign_mode="delivered", campaign_ids=sorted({key[1] for key in campaign_data}),
             budget=180, checkpoint=cache, delivery=campaign_data, cache_only=not repair, track_landings=repair,
             delivery_partial=bool(result["failed_batches"].get("direct")),
@@ -377,24 +407,27 @@ async def build(directory, period, source_directory, stage_directory, contractor
         saved_audit = bool(audit)
         if repair and campaign_data:
             print(f"[Дополнение] {project} · Метрика и настройки", flush=True)
-            previous = audit.get("metrika_goals", {})
+            previous = {} if recent else audit.get("metrika_goals", {})
             goal_report = await collect_goal_report(directory / "metrika-goal-dictionary.json", compiled_config,
                                                     registry, project, period.start, period.end, sources.selected,
-                                                    None, deadline=120, checkpoint=cache, previous=previous)
+                                                    transport, deadline=120, checkpoint=cache, previous=previous)
             if goal_report.get("goals"):
                 audit = {**audit, "metrika_goals": goal_report}
             extra = await enrich_product(compiled_config, registry, project, period, campaign_data, product_findings,
-                                         audit.get("metrika_goals", {}).get("goals", []), cache)
+                                         audit.get("metrika_goals", {}).get("goals", []), cache, transport)
             for (account, _), spend in sources.spend.items():
                 if not spend["currency"] and account in extra["currency"]:
                     spend["currency"] = extra["currency"][account]
-        if reviewed is not None:
+        if reviewed is not None and manifest is not None:
             apply_reviewed_links(reviewed, project, period, compiled_config, registry, leads, sources, manifest[2])
-        replay = lead_report(effective, manifest, leads, sources, "0" * 64, project=project, **period.as_dict(),
-                             confirmed_breakdowns=True)
+        replay = (lead_report(effective, manifest, leads, sources, "0" * 64, project=project, **period.as_dict(),
+                              confirmed_breakdowns=True) if manifest is not None else
+                  {"quality": {}, "coverage": {}, "attribution": {"campaigns": [], "without_confirmed_campaign": {}},
+                   "confirmed_campaigns": {}, "confirmed_landings": {}})
         product = rows_for_product(project, period, delivered, audit, product_findings, compiled, history, effective, replay, extra)
         product["attribution_gaps"] = sources.failures
         product["enrichment_gaps"] = extra["failures"] if extra else []
+        product["enrichment_gaps"].extend(verify_crm_totals(product))
         if reviewed is None and repair:
             product["enrichment_gaps"].append({"source": "roistat", "reason": "reviewed_primary_visit_links_unavailable"})
         product["saved_audit"] = saved_audit
@@ -442,6 +475,9 @@ def render(kind, result):
              "<p>Продукты · " + " · ".join(f'<a href="#product-{escape(project, quote=True)}">'
                                           f'{escape(_PRODUCTS.get(project, project))}</a>'
                                           for project in result["products"]) + "</p>"]
+    for issue in result.get("limitations", ()):
+        parts.append(f'<p><strong>{escape(issue["reason"])}</strong> {escape(issue["impact"])} '
+                     f'{escape(issue["action"])}</p>')
     for product, data in result["products"].items():
         parts.append(f'<h2 id="product-{escape(product, quote=True)}">{escape(_PRODUCTS.get(product, product))}</h2>')
         rows = data[kind]
@@ -507,6 +543,27 @@ def goal_table(goals):
                   ("classification", "Классификация"), ("reason", "Основание"), ("status", "Доступность")), goals)
 
 
+def write_reports(directory, data):
+    gaps = {"period": data["period"], "failed_batches": data["failed_batches"], "limitations": data.get("limitations", []),
+            "preparation_failures": data.get("preparation_failures", []), "crm_freshness": data.get("crm_freshness"),
+            "products": {project: {key: row[key] for key in ("gaps", "landing_gaps", "attribution_gaps", "enrichment_gaps", "saved_audit")}
+                         for project, row in data["products"].items()}}
+    _save_json(directory / "context-data-gaps.json", gaps)
+    _save_json(directory / "context-report-data.json", json.loads(json.dumps(data, default=str)))
+    for kind in TITLES:
+        write_context_html(directory / f"context-{kind}.html", render(kind, data))
+
+
+def write_context_html(path, html):
+    fd, draft = tempfile.mkstemp(prefix=".context-", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as output:
+            output.write(html + "\n")
+        os.replace(draft, path)
+    finally:
+        Path(draft).unlink(missing_ok=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--directory", required=True, type=Path)
@@ -535,21 +592,7 @@ def main():
             stage_version=args.stage_version, original_profile=args.original_profile, repair=args.repair_missing,
             roistat_evidence=args.roistat_evidence,
         ))
-        gaps = {"period": data["period"], "failed_batches": data["failed_batches"],
-                "products": {project: {key: row[key] for key in ("gaps", "landing_gaps", "attribution_gaps", "enrichment_gaps", "saved_audit")}
-                             for project, row in data["products"].items()}}
-        _save_json(args.directory / "context-data-gaps.json", gaps)
-        # Stored numbers stay decimal throughout calculation. JSON uses strings for decimal values.
-        _save_json(args.directory / "context-report-data.json", json.loads(json.dumps(data, default=str)))
-        for kind in TITLES:
-            html = render(kind, data)
-            fd, draft = tempfile.mkstemp(prefix=".context-", dir=args.directory)
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8") as output:
-                    output.write(html + "\n")
-                os.replace(draft, args.directory / f"context-{kind}.html")
-            finally:
-                Path(draft).unlink(missing_ok=True)
+        write_reports(args.directory, data)
         for project, row in data["products"].items():
             print(f'{project}: {len(row["campaigns"])} кампаний; '
                   f'{len(row["landings"])} посадочных; {len(row["attribution_gaps"])} пробелов чтения атрибуции.')

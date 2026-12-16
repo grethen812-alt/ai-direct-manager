@@ -324,7 +324,7 @@ async def _read_table(client, spreadsheet_id, headers, sheet, columns, count, *,
 
 
 async def read_crm_snapshot(settings, cfg, start, end, transport=None, *, checkpoint=None, progress=None,
-                            cache_only=False):
+                            cache_only=False, refresh_manifest=False):
     """Read manifest and each page once per immutable control snapshot."""
     def check_manifest(rows):
         manifest = parse_manifest(rows, cfg["dictionary_version"])
@@ -362,7 +362,7 @@ async def read_crm_snapshot(settings, cfg, start, end, transport=None, *, checkp
         return await _read_table(client, spreadsheet_id, headers, "leads", LEADS, manifest[4], read_values=values)
 
     saved = None if checkpoint is None else checkpoint.read(("crm-published",))
-    if saved is not None:
+    if saved is not None and (cache_only or not refresh_manifest):
         manifest = check_manifest(saved)
         rows = await read_pages(saved, manifest)
     elif cache_only:

@@ -8,6 +8,7 @@ import logging
 import os
 import stat
 import sys
+import time
 from dataclasses import replace
 from datetime import datetime
 from hashlib import sha256
@@ -41,6 +42,30 @@ class Checkpoint:
 
     def write(self, key, value):
         _save_json(self._file(key), value)
+
+    def is_fresh(self, key, max_age):
+        try:
+            modified = self._file(key).lstat().st_mtime
+        except FileNotFoundError:
+            return False
+        age = time.time() - modified
+        return 0 <= age < max_age
+
+
+class ReportCheckpoint(Checkpoint):
+    """Apply freshness only to the API objects that can change between requests."""
+
+    def __init__(self, path, namespace, *, recent):
+        super().__init__(path, namespace)
+        self.recent = recent
+
+    def read(self, key):
+        mutable_metadata = key[0] in {"direct_settings_current", "landing_content_current", "direct_currency"}
+        if mutable_metadata and not self.is_fresh(key, 24 * 3600):
+            return None
+        if self.recent and not mutable_metadata and not self.is_fresh(key, 3600):
+            return None
+        return super().read(key)
 
 
 def progress(source, scope, status):

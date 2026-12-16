@@ -224,7 +224,8 @@ async def enrich_product(config, registry, project, period, delivery, findings, 
         pair = row["domain"], row["path"]
         observed.setdefault(pair, set()).add((str(row["campaign_id"]), tuple(check["counter_id"] for check in row["evidence"])))
     for page, counters in by_page.items():
-        jobs.append(read(("landing_content_current", *page), lambda page=page: page_text(*page, transport),
+        jobs.append(read(("landing_content_current", *page),
+                         lambda page=page: retry_read(page_text, *page, transport, attempt_timeout=15),
                          lambda value, page=page: content.update({page: value})))
         if len(counters) != 1:
             failures.append({"source": "landing_metrics", "scope": list(page), "reason": "overlapping_counters_unresolved"})
