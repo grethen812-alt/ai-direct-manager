@@ -142,7 +142,7 @@ class AuditorPartialCoverageTest(unittest.IsolatedAsyncioTestCase):
             if scope is bad:
                 raise TimeoutError
             if scope is good and not by_roistat:
-                return [("lead-seen", ("demo-cab", item["campaign_id"], "201"), {"client_id"})]
+                return [("lead-seen", ("demo-cab", item["campaign_id"], "201"), {"client_id"}, ("example.test", "/landing"))]
             return []
 
         with patch("crm_ad_sources._campaign_states", new=AsyncMock(return_value=selected)), \

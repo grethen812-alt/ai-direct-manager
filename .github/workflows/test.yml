@@ -2,9 +2,9 @@ name: tests
 
 on:
   push:
-    branches: [master]
+    branches: ["**"]
   pull_request:
-    branches: [master]
+    branches: ["**"]
 
 jobs:
   safety-tests:
@@ -28,10 +28,8 @@ jobs:
           python -m pip install --no-deps dist/*.whl
           python -m pip check
 
-      - name: Run offline safety tests
-        run: |
-          python test_safety.py
-          python -m unittest -v test_phase1_readonly test_phase1_reports test_phase1_routing test_crm_sheets
+      - name: Run offline safety and regression tests
+        run: python run_regression_tests.py
 
       - name: Check installed entry points
         run: |

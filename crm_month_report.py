@@ -163,7 +163,7 @@ def render(summary, delivery, config, audits, *, missing_files=(), history=None,
     for item in records(config.get("campaigns")):
         key = campaign_key(item)
         if item.get("project") and key:
-            campaign_config[item["project"], *key] = item
+            campaign_config[(item["project"], *key)] = item
     invalid_delivery = 0
     delivered_count = None
     if isinstance(delivery.get("campaigns"), list):

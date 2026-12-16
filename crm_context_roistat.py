@@ -40,4 +40,4 @@ def apply_reviewed_links(data, project, period, config, registry, leads, sources
                 raise CRMError(_BAD_LINK)
         sources.evidence[lead_id][(*key, "")].add("roistat")
         if page is not None:
-            sources.landing_evidence[lead_id, *key].add(page)
+            sources.landing_evidence[(lead_id, *key)].add(page)

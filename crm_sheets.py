@@ -238,7 +238,9 @@ async def _roistat_visits(settings, project, start, end, zone, transport):
             raise ValueError
         report = data["data"][0]
         for field, boundary in (("dateFrom", "from"), ("dateTo", "to")):
-            if datetime.fromisoformat(report[field]) != datetime.fromisoformat(period[boundary]):
+            returned = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", report[field])
+            requested = re.sub(r"([+-]\d{2})(\d{2})$", r"\1:\2", period[boundary])
+            if datetime.fromisoformat(returned) != datetime.fromisoformat(requested):
                 raise ValueError
         metrics = report["mean"]["metrics"]
         if len(metrics) != 1 or metrics[0]["metric_name"] != "visits":

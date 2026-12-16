@@ -577,7 +577,7 @@ async def collect_ad_sources(config, registry, leads, *, project, start, end, zo
                 if retain_pages:
                     visits.extend(route_matches)
                     for lead_id, target, _, page in route_matches:
-                        sources.landing_evidence[lead_id, *target[:2]].add(page)
+                        sources.landing_evidence[(lead_id, *target[:2])].add(page)
             if cache_only:
                 if missing:
                     sources.failures.append({"source": "metrika", "scope": name, "error": "missing_cached_batches",

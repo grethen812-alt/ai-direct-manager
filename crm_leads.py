@@ -481,8 +481,9 @@ def lead_report(config, manifest_data, leads, sources, review_key, *, project, d
                 if len(locations) == 1:
                     page = next(iter(locations))
                     if page is not None:
-                        _increment(landing_counts[account, campaign, *page], category, stage, config)
-                        landing_stages[account, campaign, *page][stage] += 1
+                        landing_key = (account, campaign, *page)
+                        _increment(landing_counts[landing_key], category, stage, config)
+                        landing_stages[landing_key][stage] += 1
             if ad is not None:
                 _increment(ad_counts[account, campaign, ad], category, stage, config)
     spend_by_campaign = sources.spend
